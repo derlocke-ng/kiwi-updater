@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 2.10.0 — unreleased
+## 2.10.0 — 2026-12-08
 
 **Read this if you update apps with the timer:** a release that kiwi now
 refuses for your user part stops that app's updates until you look at it.

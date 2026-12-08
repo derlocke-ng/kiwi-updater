@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.0.0 — unreleased
+## 3.0.0 — 2026-12-09
 
 - **Root has its own program.** Until now the root part ran
   `/usr/local/bin/kiwi`, a full copy of kiwi: more than 3,600 lines as root,

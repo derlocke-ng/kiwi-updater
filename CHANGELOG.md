@@ -3,6 +3,49 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 2.10.0 — unreleased
+
+**Read this if you update apps with the timer:** a release that kiwi now
+refuses for your user part stops that app's updates until you look at it.
+`kiwi update` says which app and why; `kiwi trust <app>` is the way out when
+the app's maintainer really changed their signing key.
+
+- **Your apps' releases are checked, not only root's.** Until now only an
+  app's root part was held to releases signed by the key kiwi pinned for it.
+  The user part — where almost every app and kiwi itself run, and where code
+  reads your files and SSH keys — ran whatever the repository called its
+  newest release. Now:
+  - kiwi pins each app's signing key for your user part too, in
+    `~/.config/kiwi-updater/signers/`: when you install a signed app, or at
+    its next update for apps installed before 2.10. The installer pins
+    kiwi-updater's own key.
+  - A release signed by another key, an unsigned release of an app that
+    signed before, and a release older than the installed one are refused,
+    by the timer and when you run `kiwi update`.
+  - An app that has never signed a release still updates, the timer
+    included, with a note. From its first signed release on, only signed
+    releases install. Today that is ensconce, kiwi-cli-tools-desktop,
+    kiwi-server, gnome-monitor and kiwi-agent.
+  - A ref or branch your own list pins (`kiwi pin`) is followed as before,
+    with a note that it is not verified.
+  - `kiwi trust <app>` forgets the key for your user part (`--system` for
+    the root part, as before).
+  - `kiwi info` says who signed the release it would install, and
+    `kiwi doctor` lists which installed apps kiwi can verify. Kiwi Apps shows
+    the signer in an app's details. `kiwi info --porcelain` has two new
+    fields at the end: `signer` and `signer_pinned`.
+  - Your pins sit in your own folder, so they protect against a taken-over
+    app repository, not against something already running as you.
+- **The two parts of an app move together.** For an app with a root part
+  and a user part (kiwi-killswitch), an update now does the root part first.
+  If it does not move to the new release — refused, failed, or waiting for
+  your password in manual mode or without an active session — the user part
+  waits too, kiwi says so, and the run ends with an error. Before, the user
+  part updated anyway, and a new settings app or extension talked to an old
+  daemon until the next update you ran with a password.
+  - In manual mode the timer's run therefore shows as failed while an app's
+    root part waits for your password. Run `kiwi update` to update both.
+
 ## 2.9.1 — 2026-12-08
 
 - **Security: a signed tag counts only as the release it names.** git checks

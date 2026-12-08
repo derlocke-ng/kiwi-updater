@@ -17,7 +17,9 @@ This page has three parts:
 ## What users see
 
 - **Pinning.** Root keeps one key per system app, in
-  `/etc/kiwi-updater/signers/<app>`, trusted on first use:
+  `/etc/kiwi-updater/signers/<app>`, and since kiwi 2.10 each user keeps one
+  per app in `~/.config/kiwi-updater/signers/<app>`. Both are trusted on first
+  use:
   - normally, the key in the release you installed with your password;
   - on a machine from before 2.4, the key in the release already installed;
   - for kiwi-updater itself, the key its installer carries.
@@ -36,7 +38,12 @@ This page has three parts:
   signatures. The package is openssh-client(s), openssh, or openssh-keygen,
   depending on the distro; `kiwi pkg-hint ssh-keygen` prints yours.
 
-User-scope apps run with your own rights; their tags are not checked.
+User-scope apps are checked too, since kiwi 2.10: a release signed by another
+key, or unsigned after signed ones, does not install, and the timer does not
+update to it. An app that has never signed still updates, so start signing
+early: your users' kiwi holds your app to signed releases from the first one
+on. If you change keys, your users run `kiwi trust <app>` (and
+`kiwi trust --system <app>` for a root part).
 
 ---
 
@@ -134,8 +141,9 @@ If you must:
 1. Add the new key to `.github/allowed_signers`. Keep the old line until
    nobody needs to verify old tags.
 2. Release with the new key.
-3. Say in the release notes that users must run
-   `kiwi trust --system <app>` and update once with their password.
+3. Say in the release notes that users must run `kiwi trust <app>` and
+   update once; for an app with a root part also `kiwi trust --system <app>`
+   and an update with their password.
 
 ### Protect the branch
 

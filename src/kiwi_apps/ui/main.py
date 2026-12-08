@@ -1108,6 +1108,20 @@ class DetailDialog(Adw.Dialog):
                     uri=u).launch(self.win, None, None, None))
             facts.add(r)
             got = True
+        # Who signed the release an install would use (kiwi info: signer,
+        # signer_pinned, since 2.10). Absent with an older kiwi: no row.
+        if "signer" in info:
+            sig, pin = info.get("signer", ""), info.get("signer_pinned", "")
+            if not sig:
+                text = "Not signed — kiwi cannot verify its releases"
+            elif not pin:
+                text = f"{sig} — pinned when you install or next update it"
+            elif sig == pin:
+                text = f"{sig} — the key kiwi trusts for it"
+            else:
+                text = f"{sig} — not the key kiwi trusts for it ({pin})"
+            facts.add(Adw.ActionRow(title="Signed Releases", subtitle=esc(text), subtitle_selectable=True))
+            got = True
         if got:
             self.box.append(facts)
 

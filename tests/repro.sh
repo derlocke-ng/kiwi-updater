@@ -864,13 +864,17 @@ t_P25() { # the USER timer updates system halves through the wrapper; unattended
     : > $ESC
     KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; local rc1=$?
     local via; via="$(cat $ESC)"
-    f() { [[ $rc1 -eq 0 ]] && grep -q 'kiwi-system-update' <<<"$via" && grep -q both <<<"$via"; }
+    # The stub wrapper only logs, so the root half stays behind; since R1 the
+    # user half waits for it and the run fails (D7). What P25 is about is that
+    # the timer asked the wrapper, by name.
+    f() { grep -q 'kiwi-system-update' <<<"$via" && grep -q both <<<"$via"; }
     check P25 "unattended 'update --all' reaches the system half through the wrapper (rc=$rc1)" f
-    # P26: manual mode (no wrapper): unattended must skip, not prompt, not fail
+    # P26: manual mode (no wrapper): unattended must skip, never prompt. Since
+    # R1 the user half waits with it, and that is reported as a failure (D7).
     rm -f /usr/local/libexec/kiwi-system-update; : > $ESC
     KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; local rc2=$?
-    f26() { [[ $rc2 -eq 0 && ! -s $ESC ]]; }
-    check P26 "unattended without the wrapper: system half skipped, nothing escalated, exit 0 (rc=$rc2)" f26
+    f26() { [[ $rc2 -ne 0 && ! -s $ESC ]]; }
+    check P26 "unattended without the wrapper: system half skipped, nothing escalated, the waiting user half fails the run (rc=$rc2)" f26
 }
 
 t_P27() { # an installer can call the tool it just installed by NAME, on every route to it
@@ -1414,6 +1418,73 @@ t_V1() { # a signed tag counts only as the release its own header names (FIXPLAN
     check V1 "a signed tag under another release's name: ${r[*]}" f
 }
 
+t_V2() { # the user scope checks signatures too (FIXPLAN-2.10 V2, decision D6 (a))
+    # A user-scope app runs as you: it reads your files and SSH keys, and on an
+    # admin account it is root at the next sudo. Root checked every release;
+    # the user scope, where 15 of 16 catalog apps and kiwi itself run, did not.
+    um() { head -1 "$(urepo "$1")/.kiwi-installed" 2>/dev/null; }
+    uis() { [[ "$(um "$1")" == "$(git -C /tmp/kt-work-a-"$1" rev-parse "$2^{commit}")" ]] && echo "$2" || echo "not-$2"; }
+    timer() { KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; }
+    local r=() pin=$TH/.config/kiwi-updater/signers
+    # a signed app: pinned when you install it
+    mkapp a v2s user; resign a v2s v1.0.0 $KEYA
+    ku add $GITROOT/a/v2s.git >/dev/null; ku install v2s >/dev/null 2>&1
+    local pinned=no; [[ -s $pin/v2s ]] && pinned=yes; r+=("pinned=$pinned")
+    release_signed a v2s v1.1.0 $KEYA; timer;            r+=("signed/timer=$(uis v2s v1.1.0)")
+    # (a) signed by another key: refused, by the timer and by you
+    release_signed a v2s v1.2.0 $KEYB; timer;            r+=("otherkey/timer=$(uis v2s v1.1.0)")
+    ku update v2s >/dev/null 2>&1;                      r+=("otherkey/you=$(uis v2s v1.1.0)")
+    # (e) kiwi trust, then you update: the new key is pinned
+    ku trust v2s >/dev/null 2>&1; ku update v2s >/dev/null 2>&1
+    r+=("trusted-again=$(uis v2s v1.2.0)")
+    grep -qF "$(cut -d' ' -f2 $KEYB.pub)" $pin/v2s 2>/dev/null && r+=("newkey=pinned") || r+=("newkey=not-pinned")
+    # (b) unsigned after signed: refused
+    release a v2s v1.3.0; timer;                        r+=("unsigned-after-signed=$(uis v2s v1.2.0)")
+    # (c) the newest tags removed upstream, so an older one is "latest": no downgrade
+    ( cd /tmp/kt-work-a-v2s && git push -q origin :refs/tags/v1.3.0 :refs/tags/v1.2.0 )
+    timer;                                              r+=("downgrade=$(uis v2s v1.2.0)")
+    # (d) an app that never signed keeps updating by the timer (D6 (a)) ...
+    mkapp a v2u user; ku add $GITROOT/a/v2u.git >/dev/null; ku install v2u >/dev/null 2>&1
+    release a v2u v1.1.0; timer;                        r+=("never-signed/timer=$(uis v2u v1.1.0)")
+    # ... and from its first signed release on, only signed ones
+    release_signed a v2u v1.2.0 $KEYA; timer;           r+=("first-signed/timer=$(uis v2u v1.2.0)")
+    release a v2u v1.3.0; timer;                        r+=("then-unsigned=$(uis v2u v1.2.0)")
+    f() { [[ ${r[*]} != *=not-* && " ${r[*]} " == *" pinned=yes "* ]]; }
+    check V2 "user scope: ${r[*]}" f
+}
+
+t_R1() { # the two halves of an app move together: root first, the user half waits (R1, D7)
+    mkapp a r1 "user system"; resign a r1 v1.0.0 $KEYA
+    mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
+    install -Dm755 $K /usr/local/bin/kiwi
+    install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
+    local u; u="$(rootfix a r1)"; echo "$u" > /etc/kiwi-updater/apps.list
+    ku add "$u" >/dev/null
+    ku install r1 --user >/dev/null 2>&1; kr install --system r1 >/dev/null 2>&1
+    um() { head -1 "$(urepo r1)/.kiwi-installed" 2>/dev/null; }
+    sm() { head -1 /var/lib/kiwi-updater/repos/r1/.kiwi-installed 2>/dev/null; }
+    at() { git -C /tmp/kt-work-a-r1 rev-parse "$1^{commit}"; }
+    local r=()
+    # root refuses the next release (another key); the helper cannot move the root half
+    release_signed a r1 v1.1.0 $KEYB; rootfix a r1 >/dev/null
+    ku update r1 >/dev/null 2>&1; local rc1=$?
+    [[ $(um) == "$(at v1.0.0)" ]] && r+=("refused:user-waits") || r+=("refused:user-moved")
+    (( rc1 )) && r+=("refused:rc!=0") || r+=("refused:rc=0")
+    # manual mode (no helper), the timer: the root half is deferred, the user half waits (D7)
+    rm -f /usr/local/libexec/kiwi-system-update
+    release_signed a r1 v1.2.0 $KEYA; rootfix a r1 >/dev/null
+    KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; local rc2=$?
+    [[ $(um) == "$(at v1.0.0)" ]] && r+=("deferred:user-waits") || r+=("deferred:user-moved")
+    (( rc2 )) && r+=("deferred:rc!=0") || r+=("deferred:rc=0")
+    # once root is on the release, the user half follows, and all is well
+    kr update --system r1 >/dev/null 2>&1
+    KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; local rc3=$?
+    [[ $(sm) == "$(at v1.2.0)" && $(um) == "$(at v1.2.0)" ]] && r+=("root-done:user-follows") || r+=("root-done:user-stuck")
+    (( rc3 )) && r+=("root-done:rc!=0") || r+=("root-done:rc=0")
+    f() { [[ " ${r[*]} " == *" refused:user-waits refused:rc!=0 deferred:user-waits deferred:rc!=0 root-done:user-follows root-done:rc=0 "* ]]; }
+    check R1 "${r[*]}" f
+}
+
 t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs passes it to root)
     selffix
     local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
@@ -1431,7 +1502,7 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

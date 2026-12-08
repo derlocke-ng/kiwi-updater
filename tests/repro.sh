@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/repro.sh — reproduces the findings in FIXPLAN.md and FIXPLAN-2.4.md
+# tests/repro.sh — reproduces the findings in FIXPLAN.md, FIXPLAN-2.4.md and FIXPLAN-2.10.md
 # against the working tree.
 #
 # Every check asserts BEHAVIOUR, not message text, so it prints
@@ -1376,6 +1376,44 @@ t_H4B() { # the root bootstrap installs kiwi only from a release signed by its k
     check H4B "bootstrap: signed release installs ($ok) and its key is pinned ($pinned); another key's is refused ($refused)" f
 }
 
+t_V1() { # a signed tag counts only as the release its own header names (FIXPLAN-2.10 V1)
+    # A ref called v9.0.0 that points at the signed tag object of v1.0.0 has a
+    # good signature by the pinned key; only the object's own "tag" header says
+    # it is v1.0.0. Whoever can push a tag, without the key, could move root to
+    # any release ever signed, and hold it there.
+    mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
+    install -Dm755 $K /usr/local/bin/kiwi
+    install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
+    wrap() { env -i HOME=/root USER=root PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+                 bash /usr/local/libexec/kiwi-system-update "$1" >/dev/null 2>&1; }
+    at() { head -1 /var/lib/kiwi-updater/repos/$1/.kiwi-installed 2>/dev/null; }
+    is() { [[ "$(at "$1")" == "$(git -C /tmp/kt-work-a-"$1" rev-parse "$2^{commit}")" ]] && echo "$2" || echo "not-$2"; }
+    local r=()
+    mkapp a v1 system; resign a v1 v1.0.0 $KEYA; rootfix a v1 >> /etc/kiwi-updater/apps.list
+    kr install --system v1 >/dev/null 2>&1
+    release_signed a v1 v1.1.0 $KEYA; rootfix a v1 >/dev/null
+    wrap v1;                                r+=("setup=$(is v1 v1.1.0)")
+    ( cd /tmp/kt-work-a-v1 && git update-ref refs/tags/v9.0.0 "$(git rev-parse refs/tags/v1.0.0)" &&
+      git push -q origin refs/tags/v9.0.0 )
+    rootfix a v1 >/dev/null
+    wrap v1;                                r+=("wrapper=$(is v1 v1.1.0)")
+    kr update --system v1 >/dev/null 2>&1;  r+=("password=$(is v1 v1.1.0)")
+    # the bootstrap: kiwi-updater's newest tag name pointing at another signed tag object
+    local src=$TH/checkout v boot=refused
+    rm -rf $src; cp -r $W $src; chown -R $T $src
+    selffix $KEYA
+    printf 'fork namespaces="git" %s\n' "$(cut -d' ' -f1-2 $KEYA.pub)" > /etc/kiwi-updater/self-signers
+    v="$(sed -n 's/^VERSION=//p' $W/kiwi.manifest | head -1)"
+    git --git-dir=$ROOTGIT/self/kiwi-updater.git update-ref refs/tags/v99.0.0 \
+        "$(git --git-dir=$ROOTGIT/self/kiwi-updater.git rev-parse "refs/tags/v$v")"
+    rm -rf /usr/local/bin/kiwi /var/lib/kiwi-updater /etc/kiwi-updater/signers
+    env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $src/install.sh install >/dev/null 2>&1
+    [[ -e /usr/local/bin/kiwi ]] && boot=installed
+    r+=("bootstrap=$boot")
+    f() { [[ ${r[*]} != *=not-* && " ${r[*]} " == *" bootstrap=refused "* ]]; }
+    check V1 "a signed tag under another release's name: ${r[*]}" f
+}
+
 t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs passes it to root)
     selffix
     local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
@@ -1393,7 +1431,7 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

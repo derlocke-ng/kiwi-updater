@@ -216,6 +216,15 @@ root_from_own_clone() {
     exec bash "$ROOT_CLONE/install.sh" "$ACTION" ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE}
 }
 
+# A signed tag counts only as the release its own header names (FIXPLAN-2.10
+# V1): git verify-tag checks the tag object, not the name it was fetched under.
+tag_names_itself() { # dir tag
+    local hdr
+    hdr="$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null | sed -n '1,/^$/p')"
+    [[ "$(sed -n 's/^tag //p' <<<"$hdr")" == "$2" ]] &&
+        [[ "$(sed -n 's/^type //p' <<<"$hdr")" == commit ]]
+}
+
 # Before root runs anything from its own clone, the release must be signed by
 # kiwi-updater's key — the one this script carries, or for a fork named in
 # self-url, the keys in a root-owned /etc/kiwi-updater/self-signers. Then root
@@ -236,6 +245,8 @@ verify_own_release() { # tag
         return 0
     fi
     [[ -n $tag ]] || { echo "error: $ROOT_CLONE has no release tag to verify — refusing" >&2; exit 1; }
+    tag_names_itself "$ROOT_CLONE" "$tag" ||
+        { echo "error: $tag is the tag of another release, published under a new name — refusing to install it as root" >&2; exit 1; }
     local tmp; tmp="$(mktemp /tmp/kiwi-signers.XXXXXX)"
     if [[ -n $f ]]; then grep -Ev '^[[:space:]]*(#|$)' "$f" > "$tmp" || true
     else printf '%s\n' "$KIWI_SIGNER" > "$tmp"; fi

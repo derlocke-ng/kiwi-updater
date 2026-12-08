@@ -69,6 +69,11 @@ only happen for releases root can check.
   and kiwi says it could not verify the release.
 - **Signed by another key, or unsigned after earlier releases were signed:**
   refused, with or without a password.
+- **An older release under a new name:** a tag `v9.0.0` that is really the
+  signed tag of `v1.0.0`. Its signature is good, but the tag itself says it
+  is `v1.0.0`. kiwi counts a tag only as the release it names, so this is
+  refused, with or without a password, when the app's key is pinned, and is
+  treated like an unsigned release otherwise. Since kiwi 2.9.1.
 
 If an app's maintainer really changed their key:
 

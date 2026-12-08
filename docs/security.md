@@ -174,12 +174,35 @@ exactly what the helper does and no more, which is update the apps root
 already lists, to releases signed by their pinned keys. There is no helper and
 no polkit rule in this mode, so no user process can start it.
 
-## Why kiwi has two copies
+## Why kiwi has two parts
 
 **Root must never run a file you can write.** Otherwise anything running as
 you could change it and become root on the next update. kiwi lives in
-`~/.local/bin`, which you own — so the root part needs its own root-owned copy
-in `/usr/local/bin`, with its own clones in `/var/lib/kiwi-updater/repos`.
+`~/.local/bin`, which you own — so the root part needs a program of its own
+that root owns, with its own clones in `/var/lib/kiwi-updater/repos`.
+
+Since kiwi 3.0 that program is `/usr/local/libexec/kiwi-system`. Until then
+root ran a full copy of kiwi; now it runs only what the root part needs:
+reading root's lists, fetching, checking signatures, running an app's
+installer, and editing root's own lists. It has no search, no notifications,
+no desktop integration, and it does not start Python. `/usr/local/bin/kiwi`
+still exists as a path that hands over to it.
+
+The two parts talk in two ways, and neither lets your side tell root what to
+run:
+
+- **Your kiwi asks root's program** to install, update or remove an app by
+  name, through `sudo`, `pkexec` or the passwordless helper. Root resolves
+  the name from its own lists.
+- **Root's program writes a state file**, `/var/lib/kiwi-updater/state`:
+  which apps the root part has, from where, at which version, and who signed
+  them. Your kiwi reads that file to show you the root part. It no longer
+  reads root's git data.
+
+Each part says which *protocol* it speaks, a number that changes only when
+one side has to know about a change in the other. Two different versions
+with the same protocol work together, and kiwi says nothing. kiwi warns only
+when the root part has to be updated.
 
 Other tools solve the same problem the same way:
 
@@ -188,13 +211,12 @@ Other tools solve the same problem the same way:
 | dnf, apt | — | always | `/usr/bin/dnf`, installed by the distribution |
 | flatpak | `--user`, in `~/.local/share/flatpak` | `--system`, in `/var/lib/flatpak` | `flatpak-system-helper`, authorised by polkit |
 | brew | in a directory you own | — (refuses to run as root) | nothing |
-| kiwi | user part, in `~/.local` | root part, in `/var/lib` and `/usr/local` | the root-owned copy of kiwi, through the polkit helper or `sudo` |
+| kiwi | user part, in `~/.local` | root part, in `/var/lib` and `/usr/local` | `kiwi-system`, through the polkit helper or `sudo` |
 
-kiwi's shape is flatpak's. The root-owned copy is kiwi's
-`flatpak-system-helper`.
+kiwi's shape is flatpak's. `kiwi-system` is kiwi's `flatpak-system-helper`.
 
-The cost is that two copies can drift apart. `kiwi version` shows both,
-`kiwi doctor` warns, and the background updates keep the root copy current.
+`kiwi version` shows both parts, `kiwi doctor` checks that they work
+together, and the background updates keep the root part current.
 
 ### Setting up the root part
 

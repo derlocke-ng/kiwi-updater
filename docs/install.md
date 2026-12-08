@@ -93,7 +93,8 @@ kiwi-gui
 | Your lists and catalogs | `~/.config/kiwi-updater/` |
 | Clones of your apps | `~/.local/share/kiwi-updater/repos/` |
 | Background updates | `~/.config/systemd/user/kiwi-updater.timer` |
-| The root-owned copy of kiwi (root part only) | `/usr/local/bin/kiwi` |
+| Root's part of kiwi (root part only) | `/usr/local/libexec/kiwi-system`; `/usr/local/bin/kiwi` hands over to it |
+| What root's part tells your kiwi | `/var/lib/kiwi-updater/state` |
 | Root's lists, catalogs and pinned keys | `/etc/kiwi-updater/` |
 | Clones of root apps | `/var/lib/kiwi-updater/repos/` |
 | The passwordless update helper (auto mode) | `/usr/local/libexec/kiwi-system-update` and `/etc/polkit-1/rules.d/50-kiwi-updater.rules` |

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# /usr/local/bin/kiwi — the path root's part of kiwi has always had.
+#
+# Root's program is /usr/local/libexec/kiwi-system (since 3.0). This file
+# stays because things call it by this path: sudo kiwi …, an older kiwi of
+# yours, and installers of apps (kiwi pkg-hint). The two lines below are read,
+# not run, by your own kiwi to learn what root's part is.
+# shellcheck disable=SC2034
+KIWI_VERSION=@VERSION@
+# shellcheck disable=SC2034
+KIWI_PROTOCOL=@PROTOCOL@
+# Not root: this is not your kiwi. Yours is in ~/.local/bin; a PATH that has
+# /usr/local/bin first must still reach it.
+if [[ $EUID -ne 0 && -x ${HOME:-/nonexistent}/.local/bin/kiwi ]]; then
+    exec "$HOME/.local/bin/kiwi" "$@"
+fi
+exec /usr/local/libexec/kiwi-system "$@"

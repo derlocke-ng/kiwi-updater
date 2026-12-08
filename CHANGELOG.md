@@ -3,6 +3,36 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.0.0 — unreleased
+
+- **Root has its own program.** Until now the root part ran
+  `/usr/local/bin/kiwi`, a full copy of kiwi: more than 3,600 lines as root,
+  with search, notifications, the GNOME app folder and a Python start that
+  imported GTK on every install and update. Root now runs
+  `/usr/local/libexec/kiwi-system`, which has only what the root part needs:
+  it reads root's lists, fetches, checks signatures, runs an app's installer
+  and edits root's own lists. It is generated from the same source as your
+  kiwi, so both parse lists, manifests and signatures the same way.
+  - `/usr/local/bin/kiwi` stays as a path and hands over to it, so
+    `sudo kiwi …`, older versions of your own kiwi and apps' installers keep
+    working. Run by you instead of root, it starts your own kiwi.
+  - `sudo kiwi search`, `info`, `diff`, `check` and `self-update` now say to
+    run them as yourself.
+  - Root's program checks for the GUI libraries by looking for their files.
+    It no longer starts Python.
+- **The two parts talk through a state file.** Root's program writes
+  `/var/lib/kiwi-updater/state` after every change: which apps the root part
+  has, from where, at which version and release, and who signed them. Your
+  kiwi reads that file. It used to read root's git data by hand, because git
+  refuses another user's repository.
+- **A protocol number replaces the version comparison.** Your kiwi and root's
+  program may now be different versions without a warning, as long as they
+  speak the same protocol. kiwi warns only when the root part has to be
+  updated.
+- **Nothing to do when you update.** The update replaces the root part's
+  full copy by the new program and writes the state file for the apps that
+  are installed. Your lists, pinned keys, clones and mode stay as they are.
+
 ## 2.11.0 — 2026-12-09
 
 - **Timer mode, for machines nobody logs in to.** In auto mode, root parts

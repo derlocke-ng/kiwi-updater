@@ -23,6 +23,10 @@ say_bad() { printf 'check-version: %s\n' "$*" >&2; rc=1; }
 gui="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/kiwi_apps/__init__.py | head -1)"
 [[ $gui == "$bin" ]] || say_bad "src/kiwi_apps/__init__.py says ${gui:-nothing}, bin/kiwi says $bin"
 
+# root's program is generated from bin/kiwi; a stale one would ship old code to root
+bash tools/build-system.sh --check >/dev/null 2>&1 ||
+    say_bad "libexec/kiwi-system is not what bin/kiwi makes — run tools/build-system.sh"
+
 # Only when HEAD itself is tagged: on a normal commit the next tag does not
 # exist yet, and demanding one would fail every ordinary push.
 if tag="$(git describe --exact-match --tags HEAD 2>/dev/null)"; then

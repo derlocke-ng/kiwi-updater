@@ -17,7 +17,9 @@ set -euo pipefail
 # this is for kiwi and for anything else the system scope put in /usr/local.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-KIWI=/usr/local/bin/kiwi
+# root's own program (kiwi 3.0); a root part from before it has the full kiwi
+KIWI=/usr/local/libexec/kiwi-system
+[[ -x $KIWI ]] || KIWI=/usr/local/bin/kiwi
 SYS_LIST=/etc/kiwi-updater/apps.list
 
 [[ -x $KIWI ]] || { echo "kiwi is not installed at $KIWI" >&2; exit 1; }

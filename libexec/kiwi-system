@@ -3065,19 +3065,6 @@ done
 # `kiwi pkg-hint <need>…`: the same hints for install.sh and the apps' installers
 if [[ $CMD == pkg-hint ]]; then pkg_hint ${ARGS[@]+"${ARGS[@]}"}; exit 0; fi
 
-# The tool people run, run by root: fine when it is root's own (installed for
-# root, in root's home). Not a file somebody else can write, and not with
-# somebody else's home: that is `sudo ~/.local/bin/kiwi`, and root would run
-# an installer named by a list that user can write.
-if (( ! KIWI_SYSTEM )) && [[ $EUID -eq 0 ]]; then
-    _self="$(realpath -e -- "$0" 2>/dev/null || echo "$0")"
-    if [[ "$(stat -c %u -- "$_self" 2>/dev/null)" != 0 || "$(stat -c %u -- "$HOME" 2>/dev/null)" != 0 ]]; then
-        die "this kiwi or its home ($HOME) is not root's, so root will not run it.
-  Run kiwi as yourself; it asks for root when it needs it. To use kiwi as root:
-  sudo kiwi <command>, or install it for root (run get-kiwi.sh as root)."
-    fi
-fi
-
 # Root's program does root's work and nothing else (R2).
 if (( KIWI_SYSTEM )); then
     case "$CMD" in
@@ -3112,6 +3099,21 @@ gnu_tools_ok() {
 }
 gnu_tools_ok || die "kiwi needs the GNU versions of realpath, flock and find (BusyBox has too few options):
   $(pkg_hint gnu-tools)"
+
+# After the GNU tools check, which it needs (realpath -e, stat -c).
+# The tool people run, run by root: fine when it is root's own (installed for
+# root, in root's home). Not a file somebody else can write, and not with
+# somebody else's home: that is `sudo ~/.local/bin/kiwi`, and root would run
+# an installer named by a list that user can write.
+if (( ! KIWI_SYSTEM )) && [[ $EUID -eq 0 ]]; then
+    _self="$(realpath -e -- "$0" 2>/dev/null || echo "$0")"
+    if [[ "$(stat -c %u -- "$_self" 2>/dev/null)" != 0 || "$(stat -c %u -- "$HOME" 2>/dev/null)" != 0 ]]; then
+        die "this kiwi or its home ($HOME) is not root's, so root will not run it.
+  Run kiwi as yourself; it asks for root when it needs it. To use kiwi as root:
+  sudo kiwi <command>, or install it for root (run get-kiwi.sh as root)."
+    fi
+fi
+
 
 # whether this machine can run the GUIs: asked once, for every app this run
 # installs or updates (K1)

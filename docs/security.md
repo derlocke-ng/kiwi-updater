@@ -112,6 +112,10 @@ Your pins live in your own folder, so they protect you against a taken-over
 app repository, not against something that already runs as you: that could
 change them.
 
+Catalogs are checked too, since kiwi 2.11: a catalog's new commit is used only
+if it is signed by the key kiwi pinned for that catalog. See
+[Signed catalogs](catalogs.md#signed-catalogs).
+
 `kiwi info <app>` says who signed the release it would install, and Kiwi Apps
 shows it in the app's details.
 

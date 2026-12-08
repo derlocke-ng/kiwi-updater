@@ -350,6 +350,16 @@ system_uninstall() {
 }
 
 # ---------------- user phase (default, no root) -------------------------------
+# The Kiwi catalog's commits are signed with the same key (FIXPLAN-2.10 V3):
+# pin it here rather than at the first signed commit kiwi happens to see.
+pin_default_catalog() { # signers dir
+    local f; f="$1/catalogs/$(basename "${DEFAULT_CATALOG%.git}")"
+    [[ -s $f ]] && return 0
+    mkdir -p "$1/catalogs"; chmod 755 "$1" "$1/catalogs"
+    awk '{ $1 = "catalog-kiwi-catalog"; print }' <<<"$KIWI_SIGNER" > "$f"
+    chmod 644 "$f"
+}
+
 user_install() {
     say "installing kiwi to $USER_BIN"
     install -Dm755 "$SRC/bin/kiwi" "$USER_BIN/kiwi"
@@ -363,6 +373,7 @@ user_install() {
         awk '{ $1 = "kiwi-updater"; print }' <<<"$KIWI_SIGNER" > "$own_pin"
         chmod 644 "$own_pin"
     fi
+    pin_default_catalog "${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater/signers"
     # for app authors: signed releases in two commands (docs/signing.md)
     install -Dm755 "$SRC/bin/kiwi-release" "$USER_BIN/kiwi-release"
 
@@ -553,6 +564,7 @@ root_install() {
     seed_list "$SYS_CONF/apps.list"     "kiwi system apps — installed as root; options: branch=<b> ref=<tag>"
     seed_list "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
     list_has "$SYS_CONF/catalogs.list" "$DEFAULT_CATALOG" || echo "$DEFAULT_CATALOG" >> "$SYS_CONF/catalogs.list"
+    pin_default_catalog "$SYS_CONF/signers"
     register_self "$SYS_CONF/apps.list" "$SYS_DATA/repos"
     chmod go-w "$SYS_CONF"/*.list "$SYS_CONF"/settings 2>/dev/null || true   # see the user part
 

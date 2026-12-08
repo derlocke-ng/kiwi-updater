@@ -315,19 +315,90 @@ valid_catalog_urls() {
     done < <(catalog_urls)
 }
 
+# Signed catalogs (FIXPLAN-2.10 V3, decision D10). A catalog says which repos
+# exist and which name means which repo. Its newest commit was followed as it
+# was: a hostile commit could add apps, point a name nobody installed yet at
+# another repository, or pin the user half of an app to a version. Now a
+# catalog has a pinned key like an app: in signers/catalogs/<name>, per scope.
+#   - pinned: the new commit must be signed by that key and be a descendant of
+#     the one in use (no rolling the catalog back to an old signed state);
+#     otherwise the cached copy stays, and kiwi says why. Until kiwi has seen
+#     one commit signed by the pinned key (<pin>.signed), an unsigned commit is
+#     still followed, as before: the installer pins the Kiwi catalog's key
+#     ahead of its first signed commit, and a catalog must not stop updating
+#     on the day kiwi learns to check it. A commit signed by ANOTHER key is
+#     refused from the start;
+#   - not pinned and signed: the key is pinned (a catalog that never signed was
+#     followed anyway, so trusting its first signed commit adds nothing); the
+#     installer pins the Kiwi key for the Kiwi catalog, so that one is never
+#     left to first use;
+#   - not pinned and unsigned: followed, with a note in `kiwi doctor`.
+catalog_pin() { # url -> the pin file for this catalog, in this process's scope
+    local sc=user; [[ $EUID -eq 0 ]] && sc=system
+    echo "$(signers_dir "$sc")/catalogs/$(dir_name "$1")"
+}
+
+catalog_trusted() { # dir url current new -> may the catalog move from current to new?
+    local dir="$1" url="$2" cur="$3" new="$4" f key name
+    name="$(dir_name "$url")"; f="$(catalog_pin "$url")"
+    [[ -n $cur && $cur == "$new" ]] && return 0
+    if [[ -s $f ]]; then
+        local active=0; [[ -e $f.signed ]] && active=1
+        if ! command -v ssh-keygen >/dev/null 2>&1; then
+            (( active )) || return 0
+            warn "catalog $name: ssh-keygen is missing, so its signed commits cannot be checked — keeping the cached copy"
+            return 1
+        fi
+        if (( active )) && [[ -n $cur ]] && ! git -C "$dir" merge-base --is-ancestor "$cur" "$new" 2>/dev/null; then
+            warn "catalog $name: its history was rewritten (the new commit does not follow the one in use) — keeping the cached copy"
+            return 1
+        fi
+        if git -C "$dir" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$f" \
+               verify-commit -- "$new" >/dev/null 2>&1; then
+            (( active )) || { : > "$f.signed"; chmod 644 "$f.signed"; }
+            return 0
+        fi
+        if (( ! active )) && ! commit_signer "$dir" "$new" >/dev/null; then
+            return 0        # not signed yet, like every commit before it
+        fi
+        warn "catalog $name: its newest commit is not signed by the key kiwi pinned for it — keeping the cached copy"
+        warn "  (if the catalog really changed its key: kiwi catalog trust $name)"
+        return 1
+    fi
+    if key="$(commit_signer "$dir" "$new")"; then
+        mkdir -p "$(dirname "$f")"; chmod 755 "$(dirname "$(dirname "$f")")" "$(dirname "$f")" 2>/dev/null
+        printf '%s namespaces="git" %s\n' "catalog-$name" "$key" > "$f.tmp" &&
+            chmod 644 "$f.tmp" && mv -f "$f.tmp" "$f" && : > "$f.signed" && chmod 644 "$f.signed"
+        info "catalog $name: trusting commits signed by $(key_fp "$key") (its first signed commit)" >&2
+    fi
+    return 0
+}
+
 # clone/refresh all registered catalog repos (best effort — offline is fine)
 sync_catalogs() {
-    local url _ dir cdir; cdir="$(catalogs_dir)"
+    local url _ dir cdir cur new; cdir="$(catalogs_dir)"
     while read -r url _; do
         [[ -z $url ]] && continue
         dir="$cdir/$(dir_name "$url")"
         if [[ -d "$dir/.git" ]]; then
-            { git_net -C "$dir" fetch --quiet origin 2>/dev/null &&
-              git -C "$dir" reset --hard --quiet origin/HEAD 2>/dev/null; } ||
+            if ! git_net -C "$dir" fetch --quiet origin 2>/dev/null; then
+                warn "catalog sync failed, using cached copy: $url"
+                continue
+            fi
+            cur="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
+            new="$(git -C "$dir" rev-parse -q --verify origin/HEAD 2>/dev/null || true)"
+            [[ -n $new ]] || { warn "catalog sync failed, using cached copy: $url"; continue; }
+            catalog_trusted "$dir" "$url" "$cur" "$new" || continue
+            git -C "$dir" reset --hard --quiet "$new" 2>/dev/null ||
                 warn "catalog sync failed, using cached copy: $url"
         else
             mkdir -p "$cdir"
-            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || warn "cannot fetch catalog: $url"
+            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || { warn "cannot fetch catalog: $url"; continue; }
+            new="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
+            # nothing cached to fall back to: a refused first clone is no catalog
+            if ! catalog_trusted "$dir" "$url" "" "$new"; then
+                rm -rf "${dir:?}"
+            fi
         fi
     done < <(valid_catalog_urls)
 }
@@ -1623,10 +1694,21 @@ KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@opens
 # the public key a tag is signed with, "type base64", read out of its SSHSIG
 # blob: "SSHSIG", uint32 version, string publickey, … (PROTOCOL.sshsig)
 tag_signer() { # dir tag
-    local b64 bytes=() len kl kt i
-    b64="$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null |
-           sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/{/^-----/d;p;}' |
-           tr -d '\n')"
+    sshsig_key "$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null |
+                  sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/{/^-----/d;p;}' |
+                  tr -d '\n')"
+}
+
+# the same for a commit (V3, signed catalogs): git keeps a commit's signature
+# in its gpgsig header, one line per armour line, continuations indented
+commit_signer() { # dir commit
+    sshsig_key "$(git -C "$1" cat-file commit "$2" 2>/dev/null |
+                  sed -n '/^gpgsig -----BEGIN SSH SIGNATURE-----$/,/^ -----END SSH SIGNATURE-----$/{s/^gpgsig //;s/^ //;/^-----/d;p;}' |
+                  tr -d '\n')"
+}
+
+sshsig_key() { # base64 of an SSHSIG blob -> "type base64" of its public key
+    local b64="$1" bytes=() len kl kt
     [[ -n $b64 ]] || return 1
     read -r -a bytes < <(base64 -d <<<"$b64" 2>/dev/null | od -An -v -tu1 | tr '\n' ' ')
     (( ${#bytes[@]} > 18 )) || return 1
@@ -3049,6 +3131,18 @@ $(root_skew_advice "$have")"
             fi
         done
     done < <(app_entries)
+    local curl cpin
+    while read -r curl _; do
+        [[ -n ${curl:-} ]] || continue
+        cpin="$(catalog_pin "$curl")"
+        if [[ -s $cpin && -e $cpin.signed ]]; then
+            _good "catalog $(dir_name "$curl"): commits checked against $(key_fp "$(cut -d' ' -f3- "$cpin")")"
+        elif [[ -s $cpin ]]; then
+            _note "catalog $(dir_name "$curl"): its key is pinned; checked from its first signed commit on"
+        else
+            _note "catalog $(dir_name "$curl"): not signed, so kiwi cannot verify which apps it lists"
+        fi
+    done < <(catalog_urls)
 
     info "background updates"
     if ! command -v systemctl >/dev/null 2>&1; then
@@ -3230,7 +3324,26 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             rm -rf "${cdir:?}"
             info "catalog removed (installed apps stay until uninstalled)"
             ;;
-        *) die "usage: kiwi catalog add|remove <git-url> [--system] | kiwi catalog list" ;;
+        trust)
+            # forget a catalog's pinned key (V3); its next signed commit pins anew
+            local which="${1:-}" u3 f3 found=""
+            [[ -n $which ]] || die "usage: kiwi catalog trust <name|git-url> [--system]"
+            if [[ ($SCOPE_FILTER == system) && $EUID -ne 0 ]]; then
+                as_root_kiwi catalog trust "$which" --system
+                return
+            fi
+            while read -r u3 _; do
+                [[ -n ${u3:-} ]] || continue
+                [[ $u3 == "$which" || "$(dir_name "$u3")" == "$which" ]] && found="$u3"
+            done < <(catalog_urls)
+            [[ -n $found ]] || die "no registered catalog called '$which' (see 'kiwi catalog list')"
+            f3="$(catalog_pin "$found")"
+            [[ -f $f3 ]] || { info "catalog $(dir_name "$found"): no signing key pinned"; return 0; }
+            info "catalog $(dir_name "$found"): forgetting the pinned key $(key_fp "$(cut -d' ' -f3- "$f3")")"
+            rm -f "$f3" "$f3.signed"
+            info "  its next signed commit pins the key that signed it"
+            ;;
+        *) die "usage: kiwi catalog add|remove|trust <git-url> [--system] | kiwi catalog list" ;;
     esac
 }
 
@@ -3262,6 +3375,7 @@ kiwi $KIWI_VERSION — install and update open-source apps from git catalogs
   kiwi add <git-url>         track one repo directly, without a catalog
   kiwi catalog add <url>     register a catalog of apps
   kiwi catalog list|remove   manage registered catalogs
+  kiwi catalog trust <name>  forget the signing key pinned for a catalog
   kiwi sync                  refresh catalogs now
   kiwi self-update           update kiwi itself
   kiwi doctor                check this install for the things that go wrong quietly

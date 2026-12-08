@@ -10,7 +10,17 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=2.11.0
+KIWI_VERSION=3.0.0
+# What the user side and root's program agree on: the state file's format and
+# the commands the user side sends root. Raised only when one of them changes
+# in a way the other side has to know about; versions may differ freely
+# otherwise (FIXPLAN-2.10 R2).
+KIWI_PROTOCOL=1
+# 1 in root's own program, /usr/local/libexec/kiwi-system, which
+# tools/build-system.sh generates from this file with the user-only parts
+# taken out. Never set from the environment.
+KIWI_SYSTEM=0
+have() { declare -F "$1" >/dev/null; }
 
 # systemd system services start without $HOME (set -u would abort at the
 # path definitions below) — root's user-scope paths are never used anyway
@@ -74,6 +84,11 @@ root_version() {
     [[ -n $v ]] || return 1
     echo "$v"
 }
+# The protocol root's program speaks, "" for a root part from before 3.0.
+# Read from the same file, never by running it.
+root_protocol() {
+    sed -n 's/^KIWI_PROTOCOL=//p' "$ROOT_KIWI" 2>/dev/null | head -1
+}
 
 # A root copy from 1.2.1 or earlier cannot self-update (it has no notion of a
 # local scope filter overruling the manifest), so skew there is not something
@@ -114,8 +129,67 @@ note_root_skew() {
     here="$(sed -n 's/^KIWI_VERSION=//p' "$0" 2>/dev/null | head -1)"
     here="${here:-$KIWI_VERSION}"
     [[ $rv != "$here" ]] || return 0
+    # Different versions that speak the same protocol work together: say
+    # nothing. Only a root part that has to change is worth a warning.
+    [[ "$(root_protocol)" == "$KIWI_PROTOCOL" ]] && return 0
     warn "the root-owned copy of kiwi is $rv; this one is $here."
     while IFS= read -r line; do warn "$line"; done < <(root_skew_advice "$rv")
+}
+
+# ---------- root's state, for the user side ---------------------------------
+# Root writes what the user side needs to know about the system scope to one
+# file after every change (R2): which apps are installed, from where, at which
+# commit, version and release, and who signed it. The user side reads this
+# file. It used to read root's clones: git refuses another user's repository,
+# so it parsed .git/HEAD, packed-refs and .git/config by hand.
+#   kiwi-state 1
+#   protocol<TAB>1
+#   version<TAB>3.0.0
+#   app<TAB>name<TAB>url<TAB>commit<TAB>version<TAB>release tag<TAB>signer
+SYS_STATE=/var/lib/kiwi-updater/state
+declare -A SS_COMMIT=() SS_URL=()
+SS_LOADED=0 SS_HAVE=0
+sys_state_load() {
+    (( SS_LOADED )) && return 0
+    SS_LOADED=1
+    [[ $EUID -ne 0 && -r $SYS_STATE ]] || return 0
+    local kind a b c _
+    { IFS= read -r kind || true
+      [[ $kind == "kiwi-state 1" ]] || return 0
+      SS_HAVE=1
+      while IFS=$'\t' read -r kind a b c _; do
+          case "$kind" in
+              app) [[ $a =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $c =~ ^[0-9a-f]{40,64}$ ]] || continue
+                   SS_COMMIT[$a]="$c"; SS_URL[$a]="$b" ;;
+          esac
+      done
+    } < "$SYS_STATE"
+}
+# is <dir> one of root's clones that the state file answers for? -> its name
+sys_state_name() { # dir
+    [[ $EUID -ne 0 && $1 == "$SYS_REPOS"/* ]] || return 1
+    sys_state_load
+    (( SS_HAVE )) || return 1
+    local n="${1#"$SYS_REPOS"/}"; n="${n%%/*}"
+    [[ -n $n ]] && printf '%s' "$n"
+}
+write_state() { # root only: describe every installed system app
+    [[ $EUID -eq 0 && -d $SYS_REPOS ]] || return 0
+    local d n tmp tag key fp
+    tmp="$(mktemp "$SYS_DATA_DIR/.state.XXXXXX")" || return 0
+    {
+        printf 'kiwi-state 1\nprotocol\t%s\nversion\t%s\n' "$KIWI_PROTOCOL" "$KIWI_VERSION"
+        for d in "$SYS_REPOS"/*/; do
+            d="${d%/}"; n="${d##*/}"
+            [[ -f $d/.kiwi-installed && $n =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+            tag="$(release_tags_at "$d" "$(marker_sha "$d")" | tail -1)"
+            fp=""
+            [[ -n $tag ]] && command -v ssh-keygen >/dev/null 2>&1 &&
+                key="$(tag_signer "$d" "$tag")" && fp="$(key_fp "$key")"
+            printf 'app\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$(repo_origin "$d")" "$(marker_sha "$d")" \
+                "$(manifest_get "$d" VERSION "")" "$tag" "$fp"
+        done
+    } > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SYS_STATE" || rm -f "$tmp"
 }
 
 # ---------- paths -----------------------------------------------------------
@@ -527,6 +601,9 @@ check_lists() {
 # clone we have is really the repo the list is talking about.
 repo_origin() { # dir -> origin url, empty if there is none
     local u
+    # root's clone: from the state file root writes; the by-hand reading below
+    # is only for a root part from before 3.0, which writes none
+    if u="$(sys_state_name "$1")"; then printf '%s\n' "${SS_URL[$u]:-}"; return; fi
     u="$(git -C "$1" remote get-url origin 2>/dev/null)" && [[ -n $u ]] && { echo "$u"; return; }
     # git refuses a repo owned by another user ("dubious ownership"); the
     # config file itself is world-readable
@@ -659,6 +736,8 @@ sync_all_meta() {
 # repos are world-readable, so a user can read root's record directly, which
 # `git -C` cannot do: it refuses another user's repo as "dubious ownership".
 marker_sha() { # repo_dir
+    local n
+    if n="$(sys_state_name "$1")"; then printf '%s\n' "${SS_COMMIT[$n]:-}"; return 0; fi
     head -1 "$1/.kiwi-installed" 2>/dev/null || true
 }
 
@@ -986,6 +1065,10 @@ app_name() { # scope url -> manifest NAME if cloned, else dir name
 }
 
 is_installed() { # scope url
+    if [[ $1 == system && $EUID -ne 0 ]]; then
+        sys_state_load
+        if (( SS_HAVE )); then [[ -n ${SS_COMMIT[$(dir_name "$2")]:-} ]]; return; fi
+    fi
     [[ -f "$(repos_dir "$1")/$(dir_name "$2")/.kiwi-installed" ]]
 }
 
@@ -1013,6 +1096,9 @@ marker_gui() { # scope url -> 0 | 1 | "" (pre-0.5 markers have no flag)
 }
 
 local_head() { # repo_dir
+    local n
+    # root's clone, seen from the user side: the commit root says is installed
+    if n="$(sys_state_name "$1")"; then printf '%s\n' "${SS_COMMIT[$n]:--}"; return; fi
     if git -C "$1" rev-parse HEAD 2>/dev/null; then return; fi
     # fallback: read the refs by hand. git refuses repos owned by another
     # user ("dubious ownership") — e.g. a regular user listing the root-owned
@@ -1439,7 +1525,19 @@ sys.exit(0 if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 5) else 
 gui_available() {
     [[ -n ${KIWI_GUI:-} ]] && { echo "$KIWI_GUI"; return; }
     [[ -n $GUI_STACK ]] && { echo "$GUI_STACK"; return; }
-    gui_stack_probe
+    if have gui_stack_probe; then gui_stack_probe; else gui_files_probe; fi
+}
+# Root's program asks the filesystem, not python: importing GTK as root on
+# every install and update, to answer a question about files, was more code
+# running as root than the answer is worth (R2). The user side, which decides
+# for the apps' GUIs, keeps the exact probe above.
+gui_files_probe() {
+    local f
+    for f in /usr/lib64/girepository-1.0/Adw-1.typelib /usr/lib/girepository-1.0/Adw-1.typelib \
+             /usr/lib/*/girepository-1.0/Adw-1.typelib; do
+        [[ -e $f ]] && { echo 1; return; }
+    done
+    echo 0
 }
 
 # decide the GUI flavor (0/1) for an install/update:
@@ -2168,7 +2266,10 @@ dispatch() { # verb extra_flag
         sys_names+=("$(app_name system "${T_URL[$i]}")")
     done
 
-    if (( DRY_RUN )); then dry_run_plan "$verb"; return 0; fi
+    if (( DRY_RUN )); then
+        have dry_run_plan || die "--dry-run is answered by your own kiwi, not by root's program"
+        dry_run_plan "$verb"; return 0
+    fi
 
     if (( had_user )); then acquire_lock user; fi
     if [[ $EUID -eq 0 ]]; then acquire_lock system; fi
@@ -2260,9 +2361,11 @@ dispatch() { # verb extra_flag
 
     (( root_first )) && dispatch_here "$verb" 1
 
-    if [[ $verb == update && ${#UPDATED[@]} -gt 0 ]]; then
+    if [[ $verb == update && ${#UPDATED[@]} -gt 0 ]] && (( NOTIFY )) && have notify; then
         notify "Apps updated" "$(printf '%s, ' "${UPDATED[@]}" | sed 's/, $//')"
     fi
+    # what the user side knows about the system scope, after every change
+    write_state
 
     (( had_user )) && sync_app_folder
     [[ $verb == update && $EUID -ne 0 ]] && note_root_skew
@@ -2998,13 +3101,17 @@ cmd_doctor() {
 
     info "versions"
     _good "this copy is $KIWI_VERSION ($0)"
-    if have="$(root_version)"; then
+    if have root_version && have="$(root_version)"; then
         if [[ $have == "$KIWI_VERSION" ]]; then
-            _good "root-owned copy at $ROOT_KIWI is $have ($(mode_label))"
+            _good "root's program is $have ($(mode_label))"
+        elif [[ "$(root_protocol)" == "$KIWI_PROTOCOL" ]]; then
+            _good "root's program is $have, this one is $KIWI_VERSION: they work together (protocol $KIWI_PROTOCOL; $(mode_label))"
         else
             _bad "root-owned copy at $ROOT_KIWI is $have, this one is $KIWI_VERSION.
 $(root_skew_advice "$have")"
         fi
+    elif (( KIWI_SYSTEM )); then
+        _good "this is root's part of kiwi (protocol $KIWI_PROTOCOL, $(mode_label))"
     else
         _good "no system scope installed (nothing runs as root)"
     fi
@@ -3454,6 +3561,25 @@ done
 # `kiwi pkg-hint <need>…`: the same hints for install.sh and the apps' installers
 if [[ $CMD == pkg-hint ]]; then pkg_hint ${ARGS[@]+"${ARGS[@]}"}; exit 0; fi
 
+# Root's program does root's work and nothing else (R2).
+if (( KIWI_SYSTEM )); then
+    case "$CMD" in
+        protocol) echo "$KIWI_PROTOCOL"; exit 0 ;;
+        version)  echo "kiwi-system $KIWI_VERSION (protocol $KIWI_PROTOCOL)"; exit 0 ;;
+    esac
+    [[ $EUID -eq 0 ]] || die "this is root's part of kiwi. Install kiwi for yourself:
+  curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash"
+    case "$CMD" in
+        install|update|uninstall|add|catalog|sync|pin|unpin|trust|config|list|doctor|state) ;;
+        ""|help) printf '%s\n' "kiwi-system $KIWI_VERSION — root's part of kiwi: the system scope." \
+                     "It installs, updates and removes what root lists, and edits root's lists:" \
+                     "  install|update|uninstall <app>, add, catalog, pin, unpin, trust, config, list, doctor, sync" \
+                     "Everything else (search, info, diff, check, the app itself) is your own kiwi."
+                 exit 0 ;;
+        *) die "'$CMD' is not something root's part of kiwi does — run it as yourself: kiwi $CMD" ;;
+    esac
+fi
+
 command -v git >/dev/null 2>&1 || die "git is required: $(pkg_hint git)"
 # every release lookup goes through awk; minimal Fedora images ship none
 command -v awk >/dev/null 2>&1 || die "awk is required: $(pkg_hint awk)"
@@ -3471,7 +3597,7 @@ gnu_tools_ok || die "kiwi needs the GNU versions of realpath, flock and find (Bu
 
 # whether this machine can run the GUIs: asked once, for every app this run
 # installs or updates (K1)
-case "$CMD" in install|update|self-update) GUI_STACK="$(gui_stack_probe)" ;; esac
+case "$CMD" in install|update|self-update) GUI_STACK="$(gui_available)" ;; esac
 
 # the per-run ls-remote cache (Q1). As root never under $TMPDIR: a directory
 # the user can write is one where the cache could be swapped (L1).
@@ -3527,13 +3653,15 @@ register it first (kiwi add --system <url>, https:// only), then install by name
     unpin)       cmd_unpin ${ARGS[@]+"${ARGS[@]}"} ;;
     diff)        cmd_diff ${ARGS[@]+"${ARGS[@]}"} ;;
     doctor)      cmd_doctor ;;
+    state)       [[ $EUID -eq 0 ]] || die "kiwi state is root's: it writes $SYS_STATE"
+                 write_state ;;
     self-update) cmd_self_update ;;
     # if-guarded: with no root copy the bare `[[ -n ]] &&` was the script's
     # last command, so `kiwi version` exited 1 on every machine without the
     # system scope — and broke anything scripted as `kiwi version && …`.
     version)     echo "kiwi $KIWI_VERSION"
                  if root_v="$(root_version)"; then
-                     echo "root-owned copy at $ROOT_KIWI: $root_v ($(mode_label))"
+                     echo "root's program: $root_v ($(mode_label))"
                  fi ;;
     ""|help)     usage ;;
     *)           die "unknown command: $CMD (see 'kiwi help')" ;;

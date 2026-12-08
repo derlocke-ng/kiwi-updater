@@ -9,8 +9,11 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning bin/kiwi bin/kiwi-release install.sh get-kiwi.sh \
+            libexec/kiwi-system data/kiwi-shim \
             data/kiwi-system-update data/bash-completion/kiwi \
             templates/install.sh tests/*.sh tools/*.sh
+      - name: root's program is what bin/kiwi makes
+        run: bash tools/build-system.sh --check
       - name: the kit is the unmodified copy from kiwi-template
         run: bash tools/kit-check.sh
       - name: Kiwi Apps parses, and imports with GTK 4 and libadwaita

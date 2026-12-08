@@ -548,12 +548,20 @@ root_install() {
             mode=manual
         fi
     fi
-    say "installing root-owned kiwi to $SYS_BIN ($mode mode)"
+    say "installing root's part of kiwi to /usr/local/libexec/kiwi-system ($mode mode)"
     # H4: root checks release signatures with ssh-keygen; without it every
     # system update needs a password
     command -v ssh-keygen >/dev/null 2>&1 ||
         say "note: no ssh-keygen, so release signatures cannot be checked and system updates will ask for a password: $(bash "$SRC/bin/kiwi" pkg-hint ssh-keygen 2>/dev/null)"
-    install -Dm755 "$SRC/bin/kiwi" "$SYS_BIN/kiwi"
+    # Root's own program: the system scope and nothing else, generated from
+    # bin/kiwi (tools/build-system.sh). $SYS_BIN/kiwi stays as a path that
+    # hands over to it (FIXPLAN-2.10 R2); until 3.0 it was a full copy of kiwi.
+    install -Dm755 "$SRC/libexec/kiwi-system" /usr/local/libexec/kiwi-system
+    local sv sp
+    sv="$(sed -n 's/^KIWI_VERSION=//p' "$SRC/libexec/kiwi-system" | head -1)"
+    sp="$(sed -n 's/^KIWI_PROTOCOL=//p' "$SRC/libexec/kiwi-system" | head -1)"
+    sed "s/@VERSION@/$sv/; s/@PROTOCOL@/$sp/" "$SRC/data/kiwi-shim" > "$SYS_BIN/kiwi.tmp"
+    chmod 755 "$SYS_BIN/kiwi.tmp"; mv -f "$SYS_BIN/kiwi.tmp" "$SYS_BIN/kiwi"
     # /usr/local: writable everywhere, including Fedora Atomic's immutable /usr
     install -Dm644 "$SRC/data/bash-completion/kiwi" \
         /usr/local/share/bash-completion/completions/kiwi
@@ -566,6 +574,9 @@ root_install() {
     list_has "$SYS_CONF/catalogs.list" "$DEFAULT_CATALOG" || echo "$DEFAULT_CATALOG" >> "$SYS_CONF/catalogs.list"
     pin_default_catalog "$SYS_CONF/signers"
     register_self "$SYS_CONF/apps.list" "$SYS_DATA/repos"
+    # what your own kiwi reads about the system scope; a root part from before
+    # 3.0 wrote none, so write it now for the apps that are installed already
+    /usr/local/libexec/kiwi-system state 2>/dev/null || true
     chmod go-w "$SYS_CONF"/*.list "$SYS_CONF"/settings 2>/dev/null || true   # see the user part
 
     # kiwi <= 1.8 ran a root timer. System halves are updated from the USER
@@ -626,7 +637,7 @@ root_uninstall() {
           "$SYS_UNIT_DIR/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.timer" \
           /etc/polkit-1/rules.d/50-kiwi-updater.rules
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$SYS_BIN/kiwi" /usr/local/libexec/kiwi-system-update \
+    rm -f "$SYS_BIN/kiwi" /usr/local/libexec/kiwi-system /usr/local/libexec/kiwi-system-update \
           /usr/local/share/bash-completion/completions/kiwi
 
     if (( PURGE )); then

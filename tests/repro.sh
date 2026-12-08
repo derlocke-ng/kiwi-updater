@@ -63,13 +63,23 @@ printf '#!/bin/sh\necho "$*" >> %s\nexit 126\n' "$ESC" > $STUBS/pkexec
 cp $STUBS/pkexec $STUBS/sudo; chmod +x $STUBS/pkexec $STUBS/sudo
 
 ku() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} bash $K "$@" </dev/null; }
-kr() { env -i HOME=/root USER=root PATH=$STUBS:/usr/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} bash $K "$@" </dev/null; }
+# root runs its own program, kiwi-system (R2), as an installed root part does
+KS=$W/libexec/kiwi-system
+kr() { env -i HOME=/root USER=root PATH=$STUBS:/usr/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} bash $KS "$@" </dev/null; }
+# rootkiwi -> root's part as install.sh puts it: the program, and the path that hands over to it
+rootkiwi() {
+    install -Dm755 $KS /usr/local/libexec/kiwi-system
+    mkdir -p /usr/local/bin
+    sed "s/@VERSION@/$(sed -n 's/^KIWI_VERSION=//p' $KS | head -1)/; s/@PROTOCOL@/$(sed -n 's/^KIWI_PROTOCOL=//p' $KS | head -1)/" \
+        $W/data/kiwi-shim > /usr/local/bin/kiwi; chmod 755 /usr/local/bin/kiwi
+}
 urepo() { echo "$TH/.local/share/kiwi-updater/repos/$1"; }
 
 reset() {
     pkill -u $T sleep 2>/dev/null
     rm -rf $TH/.config/kiwi-updater $TH/.config/systemd $TH/.local /etc/kiwi-updater /var/lib/kiwi-updater \
            /root/.config/kiwi-updater /usr/local/bin/kiwi /usr/local/libexec/kiwi-system-update \
+           /usr/local/libexec/kiwi-system \
            /etc/systemd/system/kiwi-updater-root.service /etc/systemd/system/kiwi-updater-root.timer \
            $GITROOT $ROOTGIT /tmp/kt-*
     mkdir -p $GITROOT; chown $T $GITROOT; : > $ESC; chmod 666 $ESC
@@ -329,7 +339,7 @@ t_F16() { # do not ask for a password and then say "unknown app"
     # it. Once root lists it, the escalation names the app and says, before
     # the password, where it comes from (M4).
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     mkapp a hsvc system
     local hu=https://kiwi.test/a/hsvc.git      # https (kiwi.test, see the top)
     ulist "$hu"
@@ -557,7 +567,7 @@ t_P9() { # an app listed in BOTH lists must stay reachable in both scopes
     mkapp a dual user 'echo "scope=$KIWI_SCOPE"'
     local u; u="$(rootfix a dual)"
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
-    install -Dm755 $K /usr/local/bin/kiwi      # something for root to escalate to
+    rootkiwi      # something for root to escalate to
     echo "$u" > /etc/kiwi-updater/apps.list
     ku add "$u" >/dev/null
     ku install dual >/dev/null 2>&1
@@ -632,7 +642,7 @@ t_P13() { # a user-side pin must not mark the root half update-available for eve
     mkapp a dualpin "user system"
     local u; u="$(rootfix a dualpin)"
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     echo "$u" > /etc/kiwi-updater/apps.list
     ku add "$u" >/dev/null
     ku install dualpin --user >/dev/null 2>&1
@@ -698,7 +708,7 @@ t_P17() { # an option value from a list must never be glob-expanded
 t_P18() { # --force cannot ride the passwordless wrapper, so it must escalate directly
     mkapp a frc "user system"
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos /usr/local/libexec
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     printf '#!/bin/sh\necho "WRAPPER $*" >> %s\nexit 0\n' "$ESC" > /usr/local/libexec/kiwi-system-update
     chmod +x /usr/local/libexec/kiwi-system-update
     local u; u="$(rootfix a frc)"
@@ -854,7 +864,7 @@ t_P23() { # --with-system=manual: root-owned kiwi and lists, nothing that runs a
 t_P25() { # the USER timer updates system halves through the wrapper; unattended it never prompts
     mkapp a both "user system"
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos /usr/local/libexec
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     printf '#!/bin/sh\necho "WRAPPER $*" >> %s\nexit 0\n' "$ESC" > /usr/local/libexec/kiwi-system-update
     chmod +x /usr/local/libexec/kiwi-system-update
     local u; u="$(rootfix a both)"
@@ -896,7 +906,7 @@ pathprobe-$KIWI_SCOPE'
     ku add "$u" >/dev/null
     ku install pathprobe --user >/dev/null 2>&1; local ru=$?
     kr install --system pathprobe >/dev/null 2>&1; local rs=$?
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
     release_signed a pathprobe v1.1.0 $KEYA; rootfix a pathprobe >/dev/null
     env -i HOME=/root USER=root PATH=/usr/sbin:/usr/bin:/sbin:/bin:/root/bin \
@@ -947,7 +957,7 @@ t_P29() { # `kiwi update kiwi-updater` typed in a terminal escalates ONCE
     git clone -q "$src" $r
     git -C $r -c advice.detachedHead=false checkout -q v0.0.1
     git -C $r rev-parse HEAD > $r/.kiwi-installed
-    install -Dm755 $K /usr/local/bin/kiwi        # the system scope exists
+    rootkiwi        # the system scope exists
     : > $ESC
     # a real pty: the duplicate only happens when stdin is a terminal
     python3 -c 'import pty, sys; pty.spawn(sys.argv[1:])' \
@@ -1033,7 +1043,7 @@ t_P34() { # a self-update that replaced both copies does not report the fresh ro
     # memory after both copies on disk were replaced. It compared the new root
     # copy with its own KIWI_VERSION and warned "this one is <old> — update it
     # now". Reproduced exactly: old code in memory (bash -c), new file at $0.
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     install -Dm755 $K $TH/.local/bin/kiwi; chown -R $T $TH/.local
     # the old code in a file and SOURCED, with $0 still the path on disk: a
     # `bash -c "$old"` stopped working once bin/kiwi outgrew the kernel's
@@ -1310,7 +1320,7 @@ t_Q4() { # a plain 'kiwi update' with nothing installed fetches nothing
 
 t_H4() { # root updates without a password only to releases signed by the key it pinned
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
     wrap() { env -i HOME=/root USER=root PATH=/usr/sbin:/usr/bin:/sbin:/bin \
                  bash /usr/local/libexec/kiwi-system-update "$1" >/dev/null 2>&1; }
@@ -1387,7 +1397,7 @@ t_V1() { # a signed tag counts only as the release its own header names (FIXPLAN
     # it is v1.0.0. Whoever can push a tag, without the key, could move root to
     # any release ever signed, and hold it there.
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
     wrap() { env -i HOME=/root USER=root PATH=/usr/sbin:/usr/bin:/sbin:/bin \
                  bash /usr/local/libexec/kiwi-system-update "$1" >/dev/null 2>&1; }
@@ -1457,7 +1467,7 @@ t_V2() { # the user scope checks signatures too (FIXPLAN-2.10 V2, decision D6 (a
 t_R1() { # the two halves of an app move together: root first, the user half waits (R1, D7)
     mkapp a r1 "user system"; resign a r1 v1.0.0 $KEYA
     mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
-    install -Dm755 $K /usr/local/bin/kiwi
+    rootkiwi
     install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
     local u; u="$(rootfix a r1)"; echo "$u" > /etc/kiwi-updater/apps.list
     ku add "$u" >/dev/null
@@ -1576,6 +1586,63 @@ t_V3() { # catalogs: their newest commit must be signed by the pinned key (V3, D
     check V3 "${r[*]}" f
 }
 
+t_R2() { # root has its own program; the two sides talk through a state file and a protocol (R2)
+    local r=() st=/var/lib/kiwi-updater/state
+    # (1) the program is what bin/kiwi makes, and has none of the user-only parts
+    ( cd $W && bash tools/build-system.sh --check >/dev/null 2>&1 ) && r+=("generated=current") || r+=("generated=stale")
+    local left=0 fn
+    for fn in cmd_search cmd_info cmd_diff cmd_check cmd_self_update sync_app_folder gui_stack_probe notify as_root_kiwi; do
+        grep -q "^$fn() {" $KS && left=$((left+1)); done
+    grep -q 'python3 -c' $KS && left=$((left+1))
+    r+=("user-only-parts=$left")
+    kr search x >/dev/null 2>&1 && r+=("search=answered") || r+=("search=refused")
+    runuser -u $T -- bash $KS list >/dev/null 2>&1 && r+=("as-user=ran") || r+=("as-user=refused")
+    # (2) root writes the state file; the user side reads it, not root's .git
+    mkapp a r2 "user system"; resign a r2 v1.0.0 $KEYA
+    mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos; rootkiwi
+    local u; u="$(rootfix a r2)"; echo "$u" > /etc/kiwi-updater/apps.list
+    ku add "$u" >/dev/null; ku install r2 --user >/dev/null 2>&1; kr install --system r2 >/dev/null 2>&1
+    local c1; c1="$(git -C /tmp/kt-work-a-r2 rev-parse 'v1.0.0^{commit}')"
+    local row; row="$(awk -F'\t' '$1 == "app" && $2 == "r2"' $st 2>/dev/null)"
+    [[ "$(head -1 $st 2>/dev/null)" == "kiwi-state 1" && "$(cut -f3,4,5,6 <<<"$row")" == "$u"$'\t'"$c1"$'\t'"1.0.0"$'\t'"v1.0.0" &&
+       "$(cut -f7 <<<"$row")" == SHA256:* ]] && r+=("state=written") || r+=("state=wrong")
+    chmod 700 /var/lib/kiwi-updater/repos/r2/.git      # root's git data, closed to users
+    local line; line="$(ku list --porcelain --no-sync 2>/dev/null | awk -F'\t' '$1 == "r2"')"
+    [[ "$(cut -f4 <<<"$line")" == installed && "$(cut -f13 <<<"$line")" == "user system" ]] &&
+        r+=("user-view=from-state") || r+=("user-view=wrong($(cut -f4,13 <<<"$line" | tr '\t' '/'))")
+    release_signed a r2 v1.1.0 $KEYA; rootfix a r2 >/dev/null
+    kr update --system r2 >/dev/null 2>&1
+    [[ "$(awk -F'\t' '$2 == "r2" { print $6 }' $st)" == v1.1.0 ]] && r+=("state-after-update=v1.1.0") || r+=("state-after-update=stale")
+    kr uninstall --system r2 >/dev/null 2>&1
+    grep -q $'^app\tr2\t' $st && r+=("state-after-uninstall=listed") || r+=("state-after-uninstall=gone")
+    # (3) versions may differ while the protocol is the same: no skew warning;
+    # a root part from before 3.0 (no protocol) is still told apart by version
+    install -Dm755 $K $TH/.local/bin/kiwi; chown -R $T $TH/.local
+    mkapp a r2u user; ku add $GITROOT/a/r2u.git >/dev/null; ku install r2u >/dev/null 2>&1
+    sed -i 's/^KIWI_VERSION=.*/KIWI_VERSION=9.9.9/' /usr/local/bin/kiwi
+    local out; out="$(runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin $TH/.local/bin/kiwi update r2u </dev/null 2>&1)"
+    grep -q 'root-owned copy of kiwi is' <<<"$out" && r+=("same-protocol=warns") || r+=("same-protocol=quiet")
+    sed -i '/^KIWI_PROTOCOL=/d' /usr/local/bin/kiwi
+    out="$(runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin $TH/.local/bin/kiwi update r2u </dev/null 2>&1)"
+    grep -q 'root-owned copy of kiwi is' <<<"$out" && r+=("old-root=warns") || r+=("old-root=quiet")
+    # (4) /usr/local/bin/kiwi run by a user is the user's own kiwi
+    rootkiwi
+    out="$(runuser -u $T -- env -i HOME=$TH USER=$T PATH=/usr/bin:/bin /usr/local/bin/kiwi version 2>&1)"
+    [[ $out == "kiwi "* ]] && r+=("path-as-user=own-kiwi") || r+=("path-as-user=wrong")
+    # (5) a root part from 2.x (a full kiwi at /usr/local/bin/kiwi, no state) moves over on install
+    selffix
+    mkapp a r2m system; u="$(rootfix a r2m)"; echo "$u" >> /etc/kiwi-updater/apps.list
+    kr install --system r2m >/dev/null 2>&1
+    rm -f $st /usr/local/libexec/kiwi-system; install -Dm755 $K /usr/local/bin/kiwi
+    local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
+    env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $src/install.sh install --with-system=manual >/dev/null 2>&1
+    [[ -x /usr/local/libexec/kiwi-system ]] && grep -q '^KIWI_PROTOCOL=' /usr/local/bin/kiwi &&
+        ! grep -q '^cmd_list() {' /usr/local/bin/kiwi && grep -q $'^app\tr2m\t' $st 2>/dev/null &&
+        r+=("from-2.x=moved") || r+=("from-2.x=not-moved")
+    f() { [[ " ${r[*]} " == *" generated=current user-only-parts=0 search=refused as-user=refused state=written user-view=from-state state-after-update=v1.1.0 state-after-uninstall=gone same-protocol=quiet old-root=warns path-as-user=own-kiwi from-2.x=moved "* ]]; }
+    check R2 "${r[*]}" f
+}
+
 t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs passes it to root)
     selffix
     local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
@@ -1593,7 +1660,7 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

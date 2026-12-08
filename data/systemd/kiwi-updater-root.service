@@ -9,7 +9,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/kiwi update --all --system --quiet --signed-only
+ExecStart=/usr/local/libexec/kiwi-system update --all --system --quiet --signed-only
 Environment=KIWI_UNATTENDED=1
 # A stuck run must not hold the scope lock indefinitely.
 TimeoutStartSec=900

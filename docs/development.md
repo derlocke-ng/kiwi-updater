@@ -18,6 +18,25 @@ Do not edit `src/kiwi_apps/kit`. It is changed in kiwi-template and copied
 from there with `tools/kit-update.sh`; `tools/kit-check.sh` fails when the
 copy differs from the kit it came from.
 
+## Root's program
+
+Root does not run `bin/kiwi`. It runs `libexec/kiwi-system`, which
+`tools/build-system.sh` generates from `bin/kiwi` by taking out the functions
+only the user side needs (the `DROP` list in the tool) and setting
+`KIWI_SYSTEM=1`. So there is one source, and both parts parse lists,
+manifests and signatures the same way.
+
+- Edit `bin/kiwi`, never `libexec/kiwi-system`, then run
+  `bash tools/build-system.sh` and commit both.
+  `tools/build-system.sh --check`, `tests/check-version.sh` and CI fail when
+  the generated file is stale.
+- Code that both parts reach must not call a dropped function without
+  `have <function>`; in `bin/kiwi`, `(( KIWI_SYSTEM ))` tells the two apart.
+- Root's program writes `/var/lib/kiwi-updater/state` (`write_state`) after
+  every change; the user side reads it (`sys_state_load`).
+- Raise `KIWI_PROTOCOL` only when the state file's format or the commands the
+  user side sends root change in a way the other part has to know about.
+
 ## Tests
 
 Two test scripts. Both need root, create a user and write to `/etc`,

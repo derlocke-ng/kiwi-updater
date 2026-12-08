@@ -3,6 +3,31 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 2.9.1 — unreleased
+
+- **Security: a signed tag counts only as the release it names.** git checks
+  the signature on a tag object, not the name the tag was fetched under. So a
+  new tag `v9.0.0` that points at the signed tag of an older release, say
+  `v1.0.0`, passed as a signed `v9.0.0`. Whoever could push a tag to an app
+  with a root part could, without the signing key, move that root part back
+  to any release ever signed, without a password, and keep it there. That is
+  someone with a taken-over account, a leaked token, or a CI job that may
+  write tags: the attacker signed releases are there for. Of the catalog's
+  apps, the root part of kiwi-killswitch and kiwi's own root copy were
+  exposed.
+  - kiwi now checks the tag's own header. When an app's key is pinned, such
+    a tag is refused, with or without a password; otherwise it is treated
+    like an unsigned release.
+  - The same check is in the root setup in `install.sh`, in `get-kiwi.sh`,
+    in `kiwi-release`, and in the release workflow that apps copy
+    (`templates/release.yml`), so such a tag never becomes a GitHub release.
+  - While such a tag is the newest in an app's repository, kiwi refuses to
+    update that app's root part and says why. Delete the tag, and updates
+    continue; a machine that was already moved back then updates normally,
+    because the tag no longer makes its old release look like the newest.
+  - Root copies of kiwi get this through the password-free update, because
+    2.9.1 is itself a correctly signed release.
+
 ## 2.9.0 — 2026-11-19
 
 - **Kiwi Apps is built on the kit** from

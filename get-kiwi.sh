@@ -11,6 +11,7 @@
 # your password:
 #
 #   curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system=manual
+#   (or --with-system=timer: manual plus a root timer, for machines nobody logs in to)
 #
 # Minimal, 100% user-level, no root ever (complete for user-only apps):
 #

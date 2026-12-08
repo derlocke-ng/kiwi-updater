@@ -3,6 +3,36 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 2.11.0 — unreleased
+
+- **Timer mode, for machines nobody logs in to.** In auto mode, root parts
+  update from your own timer through a helper that polkit lets an admin run
+  only from an active session. On a box you reach over SSH, or that nobody
+  logs in to, they never updated by themselves. `--with-system=timer` is
+  manual mode plus one timer that root runs itself, `kiwi-updater-root.timer`:
+  every six hours, `kiwi update --all --system --signed-only`. It updates the
+  apps root already lists to releases signed by their pinned keys, and
+  nothing else. There is no helper and no polkit rule in this mode, so no
+  user process can start it; your own `kiwi update` asks for your password.
+  Switch with `get-kiwi.sh --with-system=timer`, and back with `=auto` or
+  `=manual`.
+- **Signed catalogs.** A catalog decides which name means which repository,
+  and kiwi followed its newest commit as it was. Now kiwi pins one signing
+  key per catalog and checks each new commit:
+  - Once kiwi has seen a commit signed by the pinned key, a new commit is
+    used only if it is signed by that key and comes after the one in use.
+    Anything else is ignored, kiwi keeps the copy it has, and says why.
+  - A commit signed by another key is ignored from the start.
+  - A catalog that has never signed is followed as before, and its first
+    signed commit pins the key. The installer pins the Kiwi key for the Kiwi
+    Network catalog; until that catalog has a signed commit, it keeps
+    updating as before.
+  - `kiwi catalog trust <name>` forgets a catalog's key; `kiwi doctor` lists
+    which catalogs kiwi can verify.
+  - If you run a catalog: sign every commit, and merge pull requests locally.
+    A merge made on GitHub's website is signed by GitHub, not by you. See
+    [Catalogs](docs/catalogs.md#signed-catalogs).
+
 ## 2.10.0 — 2026-12-08
 
 **Read this if you update apps with the timer:** a release that kiwi now

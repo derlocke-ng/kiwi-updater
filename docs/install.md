@@ -52,8 +52,26 @@ to a root app then asks for your password:
 curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system=manual
 ```
 
-`--with-system=auto` switches back. Both switches are one command and can be
-run at any time.
+**Timer mode.** For a machine where no admin is logged in, such as a box you
+only reach over SSH. In auto mode, root parts are updated from your own timer
+through a helper that polkit lets an admin run only from an active session;
+here there is none. Timer mode is manual mode plus one timer that root runs
+itself:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system=timer
+```
+
+Root's timer, `kiwi-updater-root.timer`, updates the root parts every six
+hours, to releases signed by the key it pinned for each app and nothing else.
+There is no passwordless helper and no polkit rule in this mode, so nothing a
+user process starts can make root run kiwi. Your own `kiwi update` asks for
+your password, as in manual mode. For an app with both parts, your timer
+updates the user part once root's timer has updated the root part.
+
+`--with-system=auto` switches back, and `--with-system=manual` or
+`--with-system=timer` switch again. Each is one command and can be run at any
+time.
 
 `get-kiwi.sh` clones kiwi-updater, checks that the newest release is signed by
 kiwi-updater's release key, and runs that release's `install.sh`. It refuses a
@@ -79,6 +97,8 @@ kiwi-gui
 | Root's lists, catalogs and pinned keys | `/etc/kiwi-updater/` |
 | Clones of root apps | `/var/lib/kiwi-updater/repos/` |
 | The passwordless update helper (auto mode) | `/usr/local/libexec/kiwi-system-update` and `/etc/polkit-1/rules.d/50-kiwi-updater.rules` |
+| Root's update timer (timer mode) | `/etc/systemd/system/kiwi-updater-root.timer` and `.service` |
+| Your pinned signing keys | `~/.config/kiwi-updater/signers/` |
 
 Without the root part, nothing outside your home directory is written. On
 Fedora Atomic systems `/usr` stays untouched; `/usr/local`, `/etc` and

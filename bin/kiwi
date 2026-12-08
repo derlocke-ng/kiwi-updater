@@ -10,7 +10,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=2.10.0
+KIWI_VERSION=2.11.0
 
 # systemd system services start without $HOME (set -u would abort at the
 # path definitions below) — root's user-scope paths are never used anyway
@@ -49,17 +49,19 @@ checkout is missing. Set it up with:
         kiwi-setup "$repo/install.sh" "$@"
 }
 
-# How the system scope was set up (see install.sh): "auto" has a root timer
-# and the passwordless wrapper, "manual" has neither — every system change
-# asks for a password and nothing of kiwi's runs as root unattended.
+# How the system scope was set up (see install.sh): "auto" has the
+# passwordless wrapper your timer uses, "manual" has nothing — every system
+# change asks for a password and nothing of kiwi's runs as root unattended —
+# and "timer" is manual plus a root timer that updates to signed releases only
+# (FIXPLAN-2.10 R3).
 system_mode() { cat /etc/kiwi-updater/mode 2>/dev/null || echo auto; }
 # what the mode means, for people: "auto mode" read like a leftover
 mode_label() {
-    if [[ $(system_mode) == manual ]]; then
-        echo "manual mode: system halves ask for your password"
-    else
-        echo "system halves update without a password"
-    fi
+    case "$(system_mode)" in
+        manual) echo "manual mode: system halves ask for your password" ;;
+        timer)  echo "timer mode: root's own timer updates system halves to signed releases; anything else asks for your password" ;;
+        *)      echo "system halves update without a password" ;;
+    esac
 }
 
 # The root copy is a separate file updated by its own timer, so the two can
@@ -91,6 +93,9 @@ root_skew_advice() { # root_version
             "    curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
     elif [[ $(system_mode) == manual ]]; then
         printf '%s\n' "  manual mode, so nothing updates it unasked. To do it (asks for your password):" \
+            "    kiwi update --system kiwi-updater"
+    elif [[ $(system_mode) == timer ]]; then
+        printf '%s\n' "  root's timer does this on its next run; to do it now (asks for your password):" \
             "    kiwi update --system kiwi-updater"
     else
         printf '%s\n' "  your update timer does this on its next run; to do it now (no password):" \
@@ -310,19 +315,90 @@ valid_catalog_urls() {
     done < <(catalog_urls)
 }
 
+# Signed catalogs (FIXPLAN-2.10 V3, decision D10). A catalog says which repos
+# exist and which name means which repo. Its newest commit was followed as it
+# was: a hostile commit could add apps, point a name nobody installed yet at
+# another repository, or pin the user half of an app to a version. Now a
+# catalog has a pinned key like an app: in signers/catalogs/<name>, per scope.
+#   - pinned: the new commit must be signed by that key and be a descendant of
+#     the one in use (no rolling the catalog back to an old signed state);
+#     otherwise the cached copy stays, and kiwi says why. Until kiwi has seen
+#     one commit signed by the pinned key (<pin>.signed), an unsigned commit is
+#     still followed, as before: the installer pins the Kiwi catalog's key
+#     ahead of its first signed commit, and a catalog must not stop updating
+#     on the day kiwi learns to check it. A commit signed by ANOTHER key is
+#     refused from the start;
+#   - not pinned and signed: the key is pinned (a catalog that never signed was
+#     followed anyway, so trusting its first signed commit adds nothing); the
+#     installer pins the Kiwi key for the Kiwi catalog, so that one is never
+#     left to first use;
+#   - not pinned and unsigned: followed, with a note in `kiwi doctor`.
+catalog_pin() { # url -> the pin file for this catalog, in this process's scope
+    local sc=user; [[ $EUID -eq 0 ]] && sc=system
+    echo "$(signers_dir "$sc")/catalogs/$(dir_name "$1")"
+}
+
+catalog_trusted() { # dir url current new -> may the catalog move from current to new?
+    local dir="$1" url="$2" cur="$3" new="$4" f key name
+    name="$(dir_name "$url")"; f="$(catalog_pin "$url")"
+    [[ -n $cur && $cur == "$new" ]] && return 0
+    if [[ -s $f ]]; then
+        local active=0; [[ -e $f.signed ]] && active=1
+        if ! command -v ssh-keygen >/dev/null 2>&1; then
+            (( active )) || return 0
+            warn "catalog $name: ssh-keygen is missing, so its signed commits cannot be checked — keeping the cached copy"
+            return 1
+        fi
+        if (( active )) && [[ -n $cur ]] && ! git -C "$dir" merge-base --is-ancestor "$cur" "$new" 2>/dev/null; then
+            warn "catalog $name: its history was rewritten (the new commit does not follow the one in use) — keeping the cached copy"
+            return 1
+        fi
+        if git -C "$dir" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$f" \
+               verify-commit -- "$new" >/dev/null 2>&1; then
+            (( active )) || { : > "$f.signed"; chmod 644 "$f.signed"; }
+            return 0
+        fi
+        if (( ! active )) && ! commit_signer "$dir" "$new" >/dev/null; then
+            return 0        # not signed yet, like every commit before it
+        fi
+        warn "catalog $name: its newest commit is not signed by the key kiwi pinned for it — keeping the cached copy"
+        warn "  (if the catalog really changed its key: kiwi catalog trust $name)"
+        return 1
+    fi
+    if key="$(commit_signer "$dir" "$new")"; then
+        mkdir -p "$(dirname "$f")"; chmod 755 "$(dirname "$(dirname "$f")")" "$(dirname "$f")" 2>/dev/null
+        printf '%s namespaces="git" %s\n' "catalog-$name" "$key" > "$f.tmp" &&
+            chmod 644 "$f.tmp" && mv -f "$f.tmp" "$f" && : > "$f.signed" && chmod 644 "$f.signed"
+        info "catalog $name: trusting commits signed by $(key_fp "$key") (its first signed commit)" >&2
+    fi
+    return 0
+}
+
 # clone/refresh all registered catalog repos (best effort — offline is fine)
 sync_catalogs() {
-    local url _ dir cdir; cdir="$(catalogs_dir)"
+    local url _ dir cdir cur new; cdir="$(catalogs_dir)"
     while read -r url _; do
         [[ -z $url ]] && continue
         dir="$cdir/$(dir_name "$url")"
         if [[ -d "$dir/.git" ]]; then
-            { git_net -C "$dir" fetch --quiet origin 2>/dev/null &&
-              git -C "$dir" reset --hard --quiet origin/HEAD 2>/dev/null; } ||
+            if ! git_net -C "$dir" fetch --quiet origin 2>/dev/null; then
+                warn "catalog sync failed, using cached copy: $url"
+                continue
+            fi
+            cur="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
+            new="$(git -C "$dir" rev-parse -q --verify origin/HEAD 2>/dev/null || true)"
+            [[ -n $new ]] || { warn "catalog sync failed, using cached copy: $url"; continue; }
+            catalog_trusted "$dir" "$url" "$cur" "$new" || continue
+            git -C "$dir" reset --hard --quiet "$new" 2>/dev/null ||
                 warn "catalog sync failed, using cached copy: $url"
         else
             mkdir -p "$cdir"
-            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || warn "cannot fetch catalog: $url"
+            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || { warn "cannot fetch catalog: $url"; continue; }
+            new="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
+            # nothing cached to fall back to: a refused first clone is no catalog
+            if ! catalog_trusted "$dir" "$url" "" "$new"; then
+                rm -rf "${dir:?}"
+            fi
         fi
     done < <(valid_catalog_urls)
 }
@@ -1618,10 +1694,21 @@ KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@opens
 # the public key a tag is signed with, "type base64", read out of its SSHSIG
 # blob: "SSHSIG", uint32 version, string publickey, … (PROTOCOL.sshsig)
 tag_signer() { # dir tag
-    local b64 bytes=() len kl kt i
-    b64="$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null |
-           sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/{/^-----/d;p;}' |
-           tr -d '\n')"
+    sshsig_key "$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null |
+                  sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/{/^-----/d;p;}' |
+                  tr -d '\n')"
+}
+
+# the same for a commit (V3, signed catalogs): git keeps a commit's signature
+# in its gpgsig header, one line per armour line, continuations indented
+commit_signer() { # dir commit
+    sshsig_key "$(git -C "$1" cat-file commit "$2" 2>/dev/null |
+                  sed -n '/^gpgsig -----BEGIN SSH SIGNATURE-----$/,/^ -----END SSH SIGNATURE-----$/{s/^gpgsig //;s/^ //;/^-----/d;p;}' |
+                  tr -d '\n')"
+}
+
+sshsig_key() { # base64 of an SSHSIG blob -> "type base64" of its public key
+    local b64="$1" bytes=() len kl kt
     [[ -n $b64 ]] || return 1
     read -r -a bytes < <(base64 -d <<<"$b64" 2>/dev/null | od -An -v -tu1 | tr '\n' ' ')
     (( ${#bytes[@]} > 18 )) || return 1
@@ -2012,6 +2099,13 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
             t="$(remote_target "$url" "$opts" || true)"; sha="${t%%$'\t'*}"
             if [[ -n $sha && " $(outdated_scopes "$url" "$opts" "$sha") " == *" system "* ]]; then
                 local nm; nm="$(app_name user "$url")"
+                # Timer mode: root's own timer moves the root half on its
+                # schedule, and the user half follows on this timer's next run.
+                # That is the intended order, not a problem.
+                if [[ ${KIWI_UNATTENDED:-0} == 1 && $(system_mode) == timer ]]; then
+                    log "${c_dim}$nm: waits for root's timer to update its root half, then follows${c_off}"
+                    continue
+                fi
                 warn "$nm: its root half is not on the new release, so its user half waits too"
                 warn "  (both halves stay on the same version; the root half was refused, failed,"
                 warn "   or needs your password — run: kiwi update $nm)"
@@ -2131,7 +2225,11 @@ dispatch() { # verb extra_flag
         # there to answer. Without the passwordless wrapper (manual mode, or it
         # failed) the system halves wait for the next interactive update — and
         # so do their user halves (R1, decision D7).
-        log "${c_dim}system half of ${sys_names[*]} needs a password — left for your next 'kiwi update'${c_off}"
+        if [[ $(system_mode) == timer ]]; then
+            log "${c_dim}system half of ${sys_names[*]}: root's own timer updates it${c_off}"
+        else
+            log "${c_dim}system half of ${sys_names[*]} needs a password — left for your next 'kiwi update'${c_off}"
+        fi
         sys_names=()
     fi
 
@@ -3033,6 +3131,18 @@ $(root_skew_advice "$have")"
             fi
         done
     done < <(app_entries)
+    local curl cpin
+    while read -r curl _; do
+        [[ -n ${curl:-} ]] || continue
+        cpin="$(catalog_pin "$curl")"
+        if [[ -s $cpin && -e $cpin.signed ]]; then
+            _good "catalog $(dir_name "$curl"): commits checked against $(key_fp "$(cut -d' ' -f3- "$cpin")")"
+        elif [[ -s $cpin ]]; then
+            _note "catalog $(dir_name "$curl"): its key is pinned; checked from its first signed commit on"
+        else
+            _note "catalog $(dir_name "$curl"): not signed, so kiwi cannot verify which apps it lists"
+        fi
+    done < <(catalog_urls)
 
     info "background updates"
     if ! command -v systemctl >/dev/null 2>&1; then
@@ -3052,7 +3162,17 @@ $(root_skew_advice "$have")"
             # wrapper is world-executable, so its presence can be checked from
             # here (the polkit rule itself lives in a root-only directory).
             local wrap=/usr/local/libexec/kiwi-system-update
-            if [[ $(system_mode) == manual ]]; then
+            if [[ $(system_mode) == timer ]]; then
+                if [[ -x $wrap ]]; then
+                    _bad "timer mode, but the passwordless wrapper is still installed.
+  re-run:  install.sh install --with-system=timer"
+                elif [[ "$(systemctl is-enabled kiwi-updater-root.timer 2>/dev/null || true)" == enabled ]]; then
+                    _good "timer mode: root's own timer updates system halves to signed releases"
+                else
+                    _bad "timer mode, but kiwi-updater-root.timer is not enabled.
+  sudo systemctl enable --now kiwi-updater-root.timer"
+                fi
+            elif [[ $(system_mode) == manual ]]; then
                 if [[ -x $wrap ]]; then
                     _bad "manual mode, but the passwordless wrapper is still installed.
   re-run:  install.sh install --with-system=manual"
@@ -3204,7 +3324,26 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             rm -rf "${cdir:?}"
             info "catalog removed (installed apps stay until uninstalled)"
             ;;
-        *) die "usage: kiwi catalog add|remove <git-url> [--system] | kiwi catalog list" ;;
+        trust)
+            # forget a catalog's pinned key (V3); its next signed commit pins anew
+            local which="${1:-}" u3 f3 found=""
+            [[ -n $which ]] || die "usage: kiwi catalog trust <name|git-url> [--system]"
+            if [[ ($SCOPE_FILTER == system) && $EUID -ne 0 ]]; then
+                as_root_kiwi catalog trust "$which" --system
+                return
+            fi
+            while read -r u3 _; do
+                [[ -n ${u3:-} ]] || continue
+                [[ $u3 == "$which" || "$(dir_name "$u3")" == "$which" ]] && found="$u3"
+            done < <(catalog_urls)
+            [[ -n $found ]] || die "no registered catalog called '$which' (see 'kiwi catalog list')"
+            f3="$(catalog_pin "$found")"
+            [[ -f $f3 ]] || { info "catalog $(dir_name "$found"): no signing key pinned"; return 0; }
+            info "catalog $(dir_name "$found"): forgetting the pinned key $(key_fp "$(cut -d' ' -f3- "$f3")")"
+            rm -f "$f3" "$f3.signed"
+            info "  its next signed commit pins the key that signed it"
+            ;;
+        *) die "usage: kiwi catalog add|remove|trust <git-url> [--system] | kiwi catalog list" ;;
     esac
 }
 
@@ -3236,6 +3375,7 @@ kiwi $KIWI_VERSION — install and update open-source apps from git catalogs
   kiwi add <git-url>         track one repo directly, without a catalog
   kiwi catalog add <url>     register a catalog of apps
   kiwi catalog list|remove   manage registered catalogs
+  kiwi catalog trust <name>  forget the signing key pinned for a catalog
   kiwi sync                  refresh catalogs now
   kiwi self-update           update kiwi itself
   kiwi doctor                check this install for the things that go wrong quietly

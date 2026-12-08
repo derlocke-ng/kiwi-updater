@@ -112,6 +112,10 @@ Your pins live in your own folder, so they protect you against a taken-over
 app repository, not against something that already runs as you: that could
 change them.
 
+Catalogs are checked too, since kiwi 2.11: a catalog's new commit is used only
+if it is signed by the key kiwi pinned for that catalog. See
+[Signed catalogs](catalogs.md#signed-catalogs).
+
 `kiwi info <app>` says who signed the release it would install, and Kiwi Apps
 shows it in the app's details.
 
@@ -159,6 +163,16 @@ the administrator already chose, to a release signed by its pinned key.
 
 Where polkit is missing, or older than 0.106 (Ubuntu 22.04), kiwi sets up
 manual mode and says why.
+
+## Timer mode
+
+On a machine where no admin is logged in, the helper above never runs, so
+root parts would only update when someone types a password. Timer mode
+(`--with-system=timer`) replaces the helper with a timer that root runs
+itself: `kiwi update --all --system --signed-only`, every six hours. It does
+exactly what the helper does and no more, which is update the apps root
+already lists, to releases signed by their pinned keys. There is no helper and
+no polkit rule in this mode, so no user process can start it.
 
 ## Why kiwi has two copies
 

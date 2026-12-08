@@ -21,6 +21,34 @@ add a package repository.
 your password). Root installs only apps from its own lists and catalogs; see
 [Security](security.md).
 
+## Signed catalogs
+
+Since kiwi 2.11, kiwi checks who made a catalog's newest commit before it
+uses it, the same way it checks app releases. A catalog decides which names
+mean which repositories, so a changed catalog can change what you install
+next.
+
+- kiwi pins one SSH signing key per catalog, in
+  `~/.config/kiwi-updater/signers/catalogs/<name>` (root's in
+  `/etc/kiwi-updater/signers/catalogs/`). The installer pins the Kiwi key for
+  the Kiwi Network catalog. Any other catalog's key is pinned at its first
+  signed commit.
+- Once kiwi has seen one commit signed by the pinned key, a new commit is
+  used only if it is signed by that key and comes after the commit in use. A
+  commit that fails either check is ignored: kiwi keeps the copy it has and
+  says why.
+- A commit signed by another key is ignored from the start.
+- A catalog that has never signed a commit is followed as before, and
+  `kiwi doctor` notes that kiwi cannot verify it.
+
+If a catalog really changed its key:
+
+```bash
+kiwi catalog trust <name>       # forget the pinned key; --system for root's
+```
+
+Its next signed commit then pins the key that signed it.
+
 ## `apps.list`
 
 One git URL per line, optionally followed by options. Lines starting with `#`
@@ -79,6 +107,18 @@ kiwi shows `NAME` and `DESCRIPTION` in `kiwi catalog list` and in Kiwi Apps.
 2. Add one line per app. Each app needs a `kiwi.manifest` and an
    `install.sh` — see [Writing an app](app-authors.md).
 3. Push it, and tell people to run `kiwi catalog add <url>`.
+4. Sign every commit with an SSH key, and push the commits as you made them.
+   A pull request merged on GitHub's website gets a commit signed by GitHub,
+   not by you, so kiwi would ignore it: merge locally and push instead.
+
+   ```bash
+   git config gpg.format ssh
+   git config user.signingkey ~/.ssh/catalog-key
+   git config commit.gpgSign true
+   ```
+
+   Your users' kiwi pins your key at the first signed commit it sees. From
+   then on, an unsigned commit is ignored, so sign every one.
 
 List one line per app, even if the app has a user part and a root part: the
 app's manifest declares its parts.

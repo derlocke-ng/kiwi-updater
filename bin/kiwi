@@ -1502,9 +1502,10 @@ sync_repo() { # scope url opts -> clones + checks out the target ref, echoes rep
     local tref
     IFS=$'\t' read -r sha tref <<<"$target"
     git_net -C "$dir" fetch --quiet --tags origin || { warn "fetch failed: $url"; return 1; }
-    # root checks the release before it is even checked out (H4); 2 = refused
-    if [[ $scope == system && $EUID -eq 0 ]]; then
-        release_trusted "$dir" "$url" "$tref" "$sha" || return 2
+    # the release is checked before it is even checked out (H4, V2); 2 = refused.
+    # The system scope is checked by root itself, never by the user side.
+    if [[ $scope == user || $EUID -eq 0 ]]; then
+        release_trusted "$scope" "$dir" "$url" "$tref" "$sha" "$opts" || return 2
     fi
     checkout_target "$dir" "$sha" || { warn "cannot check out $sha in $dir"; return 1; }
     echo "$dir"
@@ -1566,9 +1567,11 @@ install_one() { # scope url opts
 # Root never moves an app to an OLDER release unless root's own list pins it
 # there (M1). With catalogs no longer choosing refs, what is left is the remote
 # itself: delete the newest tag and "latest" becomes an old, vulnerable one.
-release_not_older() { # dir url opts -> fails if the target release is older than the installed one
+release_not_older() { # dir url opts [scope] -> fails if the target release is older than the installed one
     local re='^v?[0-9]+(\.[0-9]+){0,3}$' cur t tsha tref
     [[ "$(entry_opt "${3:-}" local 0)" == 1 && -n "$(entry_opt "${3:-}" ref "")" ]] && return 0
+    # in the user scope a catalog may pin a version too (root never lets it)
+    [[ ${4:-system} == user && -n "$(entry_opt "${3:-}" ref "")$(entry_opt "${3:-}" branch "")" ]] && return 0
     cur="$(release_tags_at "$1" "$(marker_sha "$1")" | tail -1)"
     [[ -n $cur ]] || return 0
     t="$(remote_target "$2" "${3:-}" || true)"
@@ -1592,8 +1595,24 @@ release_not_older() { # dir url opts -> fails if the target release is older tha
 # The key is the one inside the tag's SSH signature (git tag -s with
 # gpg.format=ssh); git verify-tag then checks it against the pinned file.
 # ---------------------------------------------------------------------------
-SIGNERS_DIR="$SYS_CONFIG_DIR/signers"
 SIGNED_ONLY=0
+
+# Since 2.10 (FIXPLAN-2.10 V2) the user scope pins and checks keys too: root's
+# pins in /etc, yours in ~/.config. Yours protect against a taken-over remote,
+# not against something already running as you, which could change them.
+signers_dir() { # scope
+    if [[ $1 == system ]]; then echo "$SYS_CONFIG_DIR/signers"; else echo "$USER_CONFIG_DIR/signers"; fi
+}
+
+# Root's authenticated moment is the password; the user scope has none, so a
+# run nobody started (the timer, KIWI_UNATTENDED=1) is its --signed-only case.
+signed_only() { # scope
+    (( SIGNED_ONLY )) || [[ $1 == user && ${KIWI_UNATTENDED:-0} == 1 ]]
+}
+
+trust_cmd() { # scope name -> how to forget the pinned key, for people
+    if [[ $1 == system ]]; then echo "kiwi trust --system $2"; else echo "kiwi trust $2"; fi
+}
 KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$'
 
 # the public key a tag is signed with, "type base64", read out of its SSHSIG
@@ -1645,64 +1664,108 @@ key_fp() { # "type base64" -> its SHA256 fingerprint, for people
     ssh-keygen -lf - <<<"$1" 2>/dev/null | awk '{print $2}'
 }
 
-pin_signer() { # name "type base64" why
-    mkdir -p "$SIGNERS_DIR"; chmod 755 "$SIGNERS_DIR"
-    printf '%s namespaces="git" %s\n' "$1" "$2" > "$SIGNERS_DIR/$1.tmp" &&
-        chmod 644 "$SIGNERS_DIR/$1.tmp" && mv -f "$SIGNERS_DIR/$1.tmp" "$SIGNERS_DIR/$1"
-    # >&2: this runs inside sync_repo, whose stdout is the clone's path
-    info "$1: trusting releases signed by $(key_fp "$2") ($3)" >&2
+# who signed the release a clone sits on: a fingerprint, or nothing (V2, for
+# `kiwi info` and Kiwi Apps). Only for clones of this user: git refuses to
+# read another user's repository, root's included.
+release_signer_fp() { # dir
+    local t key head
+    command -v ssh-keygen >/dev/null 2>&1 || return 0
+    head="$(git -C "$1" rev-parse -q --verify HEAD 2>/dev/null)" || return 0
+    t="$(release_tags_at "$1" "$head" | tail -1)"
+    [[ -n $t ]] && key="$(tag_signer "$1" "$t")" && key_fp "$key"
+    return 0
 }
 
-# a release root will not verify: refused without a password, allowed (and
-# said) with one
-unverified() { # name reason
-    if (( SIGNED_ONLY )); then
-        warn "$1: not updated without a password — $2"
+pinned_fp() { # scope url -> the fingerprint of the pinned key, or nothing
+    local f; f="$(signers_dir "$1")/$(dir_name "$2")"
+    [[ -s $f ]] && command -v ssh-keygen >/dev/null 2>&1 && key_fp "$(cut -d' ' -f3- "$f")"
+    return 0
+}
+
+pin_signer() { # scope name "type base64" why
+    local d; d="$(signers_dir "$1")"
+    mkdir -p "$d"; chmod 755 "$d"
+    printf '%s namespaces="git" %s\n' "$2" "$3" > "$d/$2.tmp" &&
+        chmod 644 "$d/$2.tmp" && mv -f "$d/$2.tmp" "$d/$2"
+    # >&2: this runs inside sync_repo, whose stdout is the clone's path
+    info "$2: trusting releases signed by $(key_fp "$3") ($4)" >&2
+}
+
+# A release kiwi cannot verify, of an app with no pinned key. Root: refused
+# without a password, allowed (and said) with one. The user scope: allowed, the
+# timer included (decision D6 (a)) — five catalog apps do not sign yet, and
+# they must not stop updating. `kiwi doctor` lists them. From the first signed
+# release on, the app is held to signed ones.
+unverified() { # scope name reason
+    if [[ $1 == user ]]; then
+        log "${c_dim}$2: $3 — not verified (its releases are not signed)${c_off}" >&2
+        return 0
+    fi
+    if signed_only "$1"; then
+        warn "$2: not updated without a password — $3"
         return 1
     fi
-    warn "$1: $2 — kiwi cannot verify it. Going ahead because you authenticated;"
+    warn "$2: $3 — kiwi cannot verify it. Going ahead because you authenticated;"
     warn "  it will not be updated without a password until its releases are signed."
     return 0
 }
 
-release_trusted() { # dir url tref sha -> may root check out <sha>?
-    local dir="$1" url="$2" tref="$3" sha="$4" name f key cur ckey
-    name="$(dir_name "$url")"; f="$SIGNERS_DIR/$name"
+release_trusted() { # scope dir url tref sha opts -> may this scope check out <sha>?
+    local scope="$1" dir="$2" url="$3" tref="$4" sha="$5" opts="${6:-}" name f key cur ckey
+    name="$(dir_name "$url")"; f="$(signers_dir "$scope")/$name"
     local re='^v?[0-9]+(\.[0-9]+){0,3}$'
+    # Your own list pins a ref or a branch: your choice, not the remote's. Said,
+    # and not refused, even for an app whose releases are signed. (Root's own
+    # list is root's choice the same way; a catalog's ref= never reaches root.)
+    if [[ $scope == user && "$(entry_opt "$opts" local 0)" == 1 ]] &&
+       [[ -n "$(entry_opt "$opts" ref "")" || -n "$(entry_opt "$opts" branch "")" ]]; then
+        log "${c_dim}$name: following the ref your list pins ($tref) — not verified${c_off}" >&2
+        return 0
+    fi
     if [[ ! $tref =~ $re ]] || [[ "$(git -C "$dir" cat-file -t "refs/tags/$tref" 2>/dev/null)" != tag ]] ||
        [[ "$(git -C "$dir" rev-parse -q --verify "refs/tags/$tref^{commit}" 2>/dev/null)" != "$sha" ]]; then
         [[ -s $f ]] && { warn "$name: $tref is not a signed release tag, and its releases are signed — refusing"; return 1; }
-        unverified "$name" "$tref is not a release tag"; return
+        unverified "$scope" "$name" "$tref is not a release tag"; return
     fi
     if ! tag_names_itself "$dir" "$tref"; then
         [[ -s $f ]] && { warn "$name: $tref is the tag of another release, published under a new name — refusing"; return 1; }
-        unverified "$name" "$tref is the tag of another release, published under a new name"; return
+        unverified "$scope" "$name" "$tref is the tag of another release, published under a new name"; return
     fi
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         [[ -s $f ]] && { warn "$name: ssh-keygen is missing, so its signed releases cannot be checked — refusing"
                          warn "  $(pkg_hint ssh-keygen)"; return 1; }
-        unverified "$name" "ssh-keygen is missing"; return
+        unverified "$scope" "$name" "ssh-keygen is missing"; return
     fi
     if ! key="$(tag_signer "$dir" "$tref")"; then
-        [[ -s $f ]] && { warn "$name: $tref is not signed, but its releases are — refusing (kiwi trust --system $name if you know why)"; return 1; }
-        unverified "$name" "$tref is not signed"; return
+        [[ -s $f ]] && { warn "$name: $tref is not signed, but its releases are — refusing ($(trust_cmd "$scope" "$name") if you know why)"; return 1; }
+        unverified "$scope" "$name" "$tref is not signed"; return
     fi
     if [[ ! -s $f ]]; then
         # Trust on first use. From the release already installed if it is
-        # signed: that code already runs as root, so trusting its signer adds
-        # nothing — and it is how machines from before 2.4 get their pins.
-        # Otherwise only with a password: then the key in this release.
-        # After `kiwi trust` the admin asked for a new key: never the old one.
+        # signed: that code already runs here, so trusting its signer adds
+        # nothing — and it is how installs from before 2.4 (root) and 2.10
+        # (you) get their pins. Otherwise only at an authenticated moment —
+        # root's password, or a run you started — : then the key in this
+        # release. After `kiwi trust` you asked for a new key: never the old one.
+        # The user scope also pins at the FIRST signed release of an app that
+        # never signed (D6 (a)): its unsigned releases were installed anyway, so
+        # trusting this one's key adds nothing either.
         cur=""
         [[ -e $f.reset ]] ||
             cur="$(release_tags_at "$dir" "$(marker_sha "$dir")" | tail -1)"
         if [[ -n $cur ]] && ckey="$(tag_signer "$dir" "$cur")"; then
-            pin_signer "$name" "$ckey" "the key of the installed $cur"
-        elif (( SIGNED_ONLY )); then
-            warn "$name: no signing key pinned yet — not updated without a password"
+            pin_signer "$scope" "$name" "$ckey" "the key of the installed $cur"
+        elif [[ $scope == user && -n "$(marker_sha "$dir")" && ! -e $f.reset ]]; then
+            pin_signer "$scope" "$name" "$key" "its first signed release; the ones before were not signed"
+        elif signed_only "$scope"; then
+            if [[ $scope == system ]]; then
+                warn "$name: no signing key pinned yet — not updated without a password"
+            else
+                warn "$name: no signing key pinned yet — run 'kiwi update $name' yourself once"
+            fi
             return 1
         else
-            pin_signer "$name" "$key" "the release being installed, authenticated"
+            pin_signer "$scope" "$name" "$key" "the release being installed, authenticated"
             rm -f "$f.reset"
         fi
     fi
@@ -1710,28 +1773,38 @@ release_trusted() { # dir url tref sha -> may root check out <sha>?
            verify-tag -- "$tref" >/dev/null 2>&1; then
         return 0
     fi
-    warn "$name: $tref is signed by $(key_fp "$key"), not by the key root trusts for it"
+    local whose=root; [[ $scope == user ]] && whose=kiwi
+    warn "$name: $tref is signed by $(key_fp "$key"), not by the key $whose trusts for it"
     warn "  ($(key_fp "$(cut -d' ' -f3- "$f")")) — refusing. If the project changed keys on purpose:"
-    warn "  kiwi trust --system $name, then update it with your password."
+    if [[ $scope == system ]]; then
+        warn "  kiwi trust --system $name, then update it with your password."
+    else
+        warn "  kiwi trust $name, then: kiwi update $name"
+    fi
     return 1
 }
 
-cmd_trust() { # --system <app>: forget the pinned key; the next authenticated install/update pins anew
-    [[ $SCOPE_FILTER == system ]] || die "usage: kiwi trust --system <app>   (signing keys are pinned for the system scope)"
-    [[ $# -eq 1 ]] || die "usage: kiwi trust --system <app>"
-    if [[ $EUID -ne 0 ]]; then
-    as_root_kiwi trust --system -- "$1"
+cmd_trust() { # [--system] <app>: forget the pinned key; the next authenticated install/update pins anew
+    [[ $# -eq 1 ]] || die "usage: kiwi trust [--system] <app>"
+    local scope=user
+    [[ $SCOPE_FILTER == system || $EUID -eq 0 ]] && scope=system
+    if [[ $scope == system && $EUID -ne 0 ]]; then
+        as_root_kiwi trust --system -- "$1"
         return
     fi
     local line url; line="$(resolve "$1")" || die "unknown app: $1"
     IFS=$'\t' read -r url _ <<<"$line"
-    local f; f="$SIGNERS_DIR/$(dir_name "$url")"
+    local f; f="$(signers_dir "$scope")/$(dir_name "$url")"
     [[ -f $f ]] || { info "$1: no signing key pinned"; return 0; }
     info "$1: forgetting the pinned key $(key_fp "$(cut -d' ' -f3- "$f")")"
     # the marker says: pin from the next release, not from the installed one
     : > "$f.reset"; chmod 644 "$f.reset"
     rm -f "$f"
-    info "  the next install or update with your password pins the key of the release it installs"
+    if [[ $scope == system ]]; then
+        info "  the next install or update with your password pins the key of the release it installs"
+    else
+        info "  your next 'kiwi update $1' pins the key of the release it installs"
+    fi
 }
 
 update_one() { # scope url opts   (appends to global UPDATED array)
@@ -1747,10 +1820,11 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     # already sat on the target, so the next run saw HEAD == target and never
     # applied the update that had not actually run.
     local before; before="$(marker_sha "$dir")"
-    if [[ $scope == system ]] && ! release_not_older "$dir" "$url" "$opts"; then
+    if ! release_not_older "$dir" "$url" "$opts" "$scope"; then
+        local sysflag=""; [[ $scope == system ]] && sysflag=" --system"
         warn "$name: the newest release offered is older than the installed one — not downgrading"
         warn "  (a release tag was removed or moved upstream; to go back on purpose, pin it:"
-        warn "   kiwi pin --system $name <tag>)"
+        warn "   kiwi pin$sysflag $name <tag>)"
         return 0
     fi
     local src=0
@@ -2546,6 +2620,10 @@ cmd_info() { # [--porcelain] [--installer] name
         for sc in $scs; do
             printf 'installed_%s=%s\n' "$sc" "$(is_installed "$sc" "$url" && echo 1 || echo 0)"
         done
+        # appended in 2.10 (V2): who signed the release an install would use,
+        # and the key kiwi holds this app's releases to in your scope
+        printf 'signer=%s\n'      "$(release_signer_fp "$dir")"
+        printf 'signer_pinned=%s\n' "$(pinned_fp user "$url")"
         return 0
     fi
 
@@ -2584,6 +2662,16 @@ cmd_info() { # [--porcelain] [--installer] name
     done
     local ipin; ipin="$(entry_opt "$opts" ref "")"
     [[ -n $ipin ]] && printf '  %-12s %s%s%s\n' pinned "$c_ylw" "$ipin" "$c_off"
+    local isig ipinned; isig="$(release_signer_fp "$dir")"; ipinned="$(pinned_fp user "$url")"
+    if [[ -z $isig ]]; then
+        printf '  %-12s %snot signed — kiwi cannot verify its releases%s\n' signed "$c_ylw" "$c_off"
+    elif [[ -z $ipinned ]]; then
+        printf '  %-12s %s (pinned when you install or next update it)\n' signed "$isig"
+    elif [[ $isig == "$ipinned" ]]; then
+        printf '  %-12s %s, the key kiwi trusts for it\n' signed "$isig"
+    else
+        printf '  %-12s %s%s — not the key kiwi trusts for it (%s)%s\n' signed "$c_ylw" "$isig" "$ipinned" "$c_off"
+    fi
     if [[ $scs == *system* ]]; then
         printf '\n  %sThis app needs root.%s %s\n' "$c_ylw" "$c_off" \
             "$(manifest_get "$dir" ROOT_REASON "it installs files and services outside your home directory")"
@@ -2894,6 +2982,28 @@ $(root_skew_advice "$have")"
         done
     done < <(app_entries)
 
+    # V2: which installed apps kiwi can verify. Root's pins are readable from
+    # here; root's clones are not (git refuses another user's repository).
+    info "signed releases"
+    while IFS=$'\t' read -r url opts; do
+        [[ -z $url ]] && continue
+        for sc in $(real_scopes); do
+            is_installed "$sc" "$url" || continue
+            local fp; fp="$(pinned_fp "$sc" "$url")"
+            if [[ -n $fp ]]; then
+                _good "$(dir_name "$url") ($sc): releases checked against $fp"
+            elif [[ -s "$(signers_dir "$sc")/$(dir_name "$url")" ]]; then
+                _good "$(dir_name "$url") ($sc): releases checked against its pinned key"
+            elif [[ $sc == user && -n "$(release_signer_fp "$(scope_dir user "$url")")" ]]; then
+                _note "$(dir_name "$url") ($sc): signed; its key is pinned at the next update"
+            elif [[ $sc == user ]]; then
+                _note "$(dir_name "$url") ($sc): its releases are not signed, so kiwi cannot verify them"
+            else
+                _note "$(dir_name "$url") ($sc): no key pinned; root updates it only with your password"
+            fi
+        done
+    done < <(app_entries)
+
     info "background updates"
     if ! command -v systemctl >/dev/null 2>&1; then
         _note "no systemctl here, so nothing to check"
@@ -3099,7 +3209,7 @@ kiwi $KIWI_VERSION — install and update open-source apps from git catalogs
   kiwi sync                  refresh catalogs now
   kiwi self-update           update kiwi itself
   kiwi doctor                check this install for the things that go wrong quietly
-  kiwi trust --system <app>  forget the signing key pinned for a system app
+  kiwi trust [--system] <app> forget the signing key pinned for an app (its root part)
   kiwi config auto-deps ask|yes|no   install missing packages: ask first (default), always, never
 
 Options: --user / --system (limit to one scope), --cli-only / --gui,

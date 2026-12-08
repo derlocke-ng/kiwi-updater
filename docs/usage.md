@@ -62,7 +62,7 @@ kiwi version                   # this copy and the root-owned copy
 | `kiwi sync` | Fetch catalogs and app details now. |
 | `kiwi self-update` | Update kiwi itself (the background updates do this too). |
 | `kiwi doctor` | Check the installation. |
-| `kiwi trust --system <app>` | Forget the signing key root pinned for an app. See [Security](security.md). |
+| `kiwi trust <app>` | Forget the signing key kiwi pinned for an app; `--system` for its root part. See [Security](security.md). |
 | `kiwi version` | Show the version of this copy and of the root-owned copy. |
 
 Options can go anywhere on the line. `--` ends the options.

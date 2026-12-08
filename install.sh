@@ -348,6 +348,16 @@ system_uninstall() {
 user_install() {
     say "installing kiwi to $USER_BIN"
     install -Dm755 "$SRC/bin/kiwi" "$USER_BIN/kiwi"
+    # kiwi checks your apps' releases since 2.10 (FIXPLAN-2.10 V2). Its own key
+    # is known, so for a checkout of kiwi-updater's own repository it is pinned
+    # here rather than trusted on first use — as root's bootstrap does.
+    local own_pin="${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater/signers/kiwi-updater" origin
+    origin="$(git -C "$SRC" remote get-url origin 2>/dev/null || true)"
+    if [[ ${origin%.git} == "${CANONICAL_URL%.git}" && ! -s $own_pin ]]; then
+        mkdir -p "$(dirname "$own_pin")"
+        awk '{ $1 = "kiwi-updater"; print }' <<<"$KIWI_SIGNER" > "$own_pin"
+        chmod 644 "$own_pin"
+    fi
     # for app authors: signed releases in two commands (docs/signing.md)
     install -Dm755 "$SRC/bin/kiwi-release" "$USER_BIN/kiwi-release"
 

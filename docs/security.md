@@ -7,12 +7,12 @@ you can read it first.
 
 ## When you type a password
 
-| | Needs root | Asks for your password |
-|---|---|---|
-| Anything in the user part | no | no |
-| **Installing** an app with a root part | yes | yes |
-| **Uninstalling** it | yes | yes |
-| **Updating** it | yes | **no**, if the release is signed by the key root pinned for the app (auto mode); otherwise yes |
+| | Needs root | Asks for your password | What kiwi checks before it runs |
+|---|---|---|---|
+| Anything in the user part | no | no | a signed release, by the key kiwi pinned for the app (see [Signed releases](#signed-releases)) |
+| **Installing** an app with a root part | yes | yes | a signed release, by the key root pins now |
+| **Uninstalling** it | yes | yes | — |
+| **Updating** it | yes | **no**, if the release is signed by the key root pinned for the app (auto mode); otherwise yes | a signed release, by the key root pinned |
 
 Before any password prompt, kiwi shows, for each root app:
 
@@ -57,8 +57,12 @@ Root's git checks every object it downloads and runs no git hooks.
 
 ## Signed releases
 
-Updates without a password run new code as root that nobody looked at. So they
-only happen for releases root can check.
+Updates run new code that nobody looked at: as root for a root part, as you
+for everything else. So kiwi checks who signed a release before it runs it.
+An app's maintainer signs each release tag with an SSH key, and kiwi *pins*
+that key: it remembers it, and from then on accepts releases signed by it.
+
+### The root part
 
 - **Pinning.** Root keeps one SSH signing key per app, in
   `/etc/kiwi-updater/signers/<app>`. It is pinned when you install the app
@@ -82,9 +86,39 @@ kiwi trust --system <app>     # forget the pinned key
 kiwi update <app>             # with your password: pins the key of the new release
 ```
 
+### The user part
+
+Since kiwi 2.10 the user part is checked the same way. That is where most
+apps run, kiwi itself included, and code that runs as you can read your
+files and SSH keys.
+
+- **Pinning.** kiwi keeps your pins in `~/.config/kiwi-updater/signers/<app>`.
+  A key is pinned when you install a signed app, or at its next update if it
+  was installed before 2.10. For kiwi-updater itself, the installer pins the
+  key it carries.
+- **Signed by that key:** updates, by the timer too.
+- **Signed by another key, unsigned after earlier releases were signed, or an
+  older release than the installed one:** refused, by the timer and when you
+  run `kiwi update`.
+- **An app that has never signed a release:** still updates, the timer
+  included, and `kiwi doctor` notes that kiwi cannot verify it. From its first
+  signed release on, only signed releases install.
+- **A ref or branch your own list pins** (`kiwi pin`): followed as you chose,
+  with a note that it is not verified.
+- If an app's maintainer really changed their key: `kiwi trust <app>`, then
+  `kiwi update <app>`.
+
+Your pins live in your own folder, so they protect you against a taken-over
+app repository, not against something that already runs as you: that could
+change them.
+
+`kiwi info <app>` says who signed the release it would install, and Kiwi Apps
+shows it in the app's details.
+
 kiwi-updater itself is checked the same way, and more: `get-kiwi.sh` and the
 root setup refuse a kiwi-updater release that is not signed by its release
-key, before they install anything. Then root pins that key.
+key, before they install anything. Then root pins that key, and the
+installer pins it for your user part too.
 
 Checking signatures needs `ssh-keygen`; `kiwi doctor` tells you when it is
 missing. How app authors sign their releases is in

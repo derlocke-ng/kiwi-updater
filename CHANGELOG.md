@@ -3,6 +3,27 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.1.0 — unreleased
+
+- **kiwi for root.** kiwi is a tool for a user, with root's part as its
+  helper, and root is a user too. Run `get-kiwi.sh` as root (logged in as
+  root, not through `sudo`) and root gets the same kiwi as anyone: the tool
+  in `/root/.local/bin`, root's own apps in `/root/.local`, and every command,
+  `search`, `info`, `diff` and `check` included. Apps with a root part go
+  through root's part, without a prompt. This is for machines where you only
+  work as root; on a desktop nothing changes.
+  - 3.0.0 had left someone who works as root with root's part alone, which
+    does not search or show app details. `sudo kiwi` from your own account is
+    still root's part alone, and now says how to get all of kiwi as root.
+  - `kiwi` on root's command line starts root's own kiwi when root has one.
+    Calls meant for the root part (`--system`, the update helper) still go to
+    root's part.
+  - Somebody else's kiwi run as root (`sudo ~/.local/bin/kiwi`) is refused:
+    root would run what that user's lists name. Before, it quietly acted as
+    the root part.
+  - A timer run as root updates root parts to signed releases only, like the
+    helper does for everyone else.
+
 ## 3.0.0 — 2026-12-09
 
 - **Root has its own program.** Until now the root part ran

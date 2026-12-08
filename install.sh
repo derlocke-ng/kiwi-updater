@@ -34,6 +34,7 @@ ACTION="${1:-install}"
 PURGE=0
 WITH_SYSTEM=0
 CLI_ONLY=0
+FOR_ROOT=0
 # How the system scope behaves, recorded in /etc/kiwi-updater/mode:
 #   auto    your own timer updates the system halves too, without a password,
 #           through the wrapper the polkit rule grants to active wheel sessions
@@ -54,6 +55,9 @@ for arg in "${@:2}"; do
         --with-system=manual) WITH_SYSTEM=1; SYSTEM_MODE=manual ;;
         --with-system=timer)  WITH_SYSTEM=1; SYSTEM_MODE=timer ;;
         --cli-only)           CLI_ONLY=1 ;;
+        # kiwi for root as a user (get-kiwi.sh run by root passes it): root's
+        # helper, and the same tool anybody gets, in /root/.local
+        --for-root)           FOR_ROOT=1 ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
 done
@@ -218,7 +222,8 @@ root_from_own_clone() {
     verify_own_release "$tag"
     chmod -R a+rX "$ROOT_CLONE"
     say "installing the system scope from $url${tag:+ ($tag)} — not from $SRC"
-    exec bash "$ROOT_CLONE/install.sh" "$ACTION" ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE}
+    local pass=(); (( FOR_ROOT )) && pass+=(--for-root); (( CLI_ONLY )) && pass+=(--cli-only)
+    exec bash "$ROOT_CLONE/install.sh" "$ACTION" ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE} ${pass[@]+"${pass[@]}"}
 }
 
 # A signed tag counts only as the release its own header names (FIXPLAN-2.10
@@ -670,7 +675,11 @@ case "$ACTION" in install|update|uninstall) ;; *)
     echo "usage: $0 install|update|uninstall [--purge] [--with-system[=auto|manual|timer]] [--cli-only]" >&2; exit 1 ;;
 esac
 
-if [[ $EUID -eq 0 ]]; then
+if [[ $EUID -eq 0 && ${KIWI_SCOPE:-} == user ]]; then
+    # root's own kiwi (installed for root) updating or removing itself: the
+    # user part, in root's home, like anybody's
+    "user_$ACTION"
+elif [[ $EUID -eq 0 ]]; then
     # invoked as root (the system service, or the bootstrap below). Root
     # installs kiwi only from its own clone (M5); from anywhere else this
     # script just fetches that and hands over.
@@ -678,6 +687,17 @@ if [[ $EUID -eq 0 ]]; then
         root_from_own_clone
     fi
     "root_$ACTION"
+    # kiwi for root as a user: after root's helper, the tool itself, from the
+    # same root-owned clone. No polkit helper is needed for it (manual mode is
+    # enough): root runs its program without being asked.
+    if (( FOR_ROOT )) && [[ $ACTION == install ]]; then
+        say "installing kiwi for root, in $HOME/.local"
+        user_install
+        say "root uses kiwi like any user: kiwi list, kiwi install <app>"
+        case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *)
+            say "  /usr/local/bin/kiwi starts it, so it works without ~/.local/bin on root's PATH" ;;
+        esac
+    fi
 elif (( WITH_SYSTEM )) && [[ $ACTION == install ]]; then
     user_install
     # Bootstrap: the ONLY path that runs this script as root, because no

@@ -1643,6 +1643,49 @@ t_R2() { # root has its own program; the two sides talk through a state file and
     check R2 "${r[*]}" f
 }
 
+t_RU() { # kiwi for root: root installs the user tool and uses it like any user (3.1)
+    selffix
+    local src=$TH/checkout r=(); rm -rf $src /root/.local /root/.config/kiwi-updater; cp -r $W $src; chown -R $T $src
+    env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $src/install.sh install --with-system=manual --for-root --cli-only >/dev/null 2>&1
+    [[ -x /root/.local/bin/kiwi && -x /usr/local/libexec/kiwi-system ]] && grep -q '^cmd_search() {' /root/.local/bin/kiwi &&
+        r+=("installed=tool+helper") || r+=("installed=no")
+    # root types `kiwi`: /usr/local/bin/kiwi, which starts root's own tool
+    rk() { env -i HOME=/root USER=root PATH=$STUBS:/usr/local/bin:/usr/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} kiwi "$@" </dev/null; }
+    [[ "$(rk version 2>/dev/null | head -1)" == "kiwi "* ]] && r+=("kiwi=own-tool") || r+=("kiwi=helper")
+    # a user-only app goes to root's home, a root app through root's program, no password asked
+    mkapp a ruser user 'echo "u" > "$HOME/.ru-user-ran"'; mkapp a rusys system
+    local u; u="$(rootfix a rusys)"; echo "$u" >> /etc/kiwi-updater/apps.list
+    rk add "$(rootfix a ruser)" >/dev/null 2>&1; : > $ESC
+    rk install ruser >/dev/null 2>&1
+    [[ -f /root/.local/share/kiwi-updater/repos/ruser/.kiwi-installed && -f /root/.ru-user-ran ]] && r+=("user-app=in-roots-home") || r+=("user-app=no")
+    rk install rusys >/dev/null 2>&1
+    [[ -f /var/lib/kiwi-updater/repos/rusys/.kiwi-installed && ! -s $ESC ]] && r+=("root-app=direct") || r+=("root-app=no($(wc -l < $ESC) asked)")
+    # into variables first: grep -q on a pipe ends it early, and pipefail calls that a failure
+    local n=0 o
+    o="$(rk search ruser 2>/dev/null)";      grep -q ruser <<<"$o" && n=$((n+1))
+    o="$(rk info rusys 2>/dev/null)";        grep -q 'desc of rusys' <<<"$o" && n=$((n+1))
+    o="$(rk list --porcelain 2>/dev/null)";  [[ -n "$(awk -F'\t' '$1 == "rusys" && $4 == "installed"' <<<"$o")" ]] && n=$((n+1))
+    r+=("reads=$n/3")
+    # updates: both, and the timer's run too (signed-only for the root half)
+    release a ruser v1.1.0; rootfix a ruser >/dev/null; release a rusys v1.1.0; rootfix a rusys >/dev/null
+    rk update >/dev/null 2>&1
+    [[ "$(head -1 /root/.local/share/kiwi-updater/repos/ruser/.kiwi-installed)" == "$(git -C /tmp/kt-work-a-ruser rev-parse 'v1.1.0^{commit}')" &&
+       "$(head -1 /var/lib/kiwi-updater/repos/rusys/.kiwi-installed)" == "$(git -C /tmp/kt-work-a-rusys rev-parse 'v1.1.0^{commit}')" ]] &&
+        r+=("update=both") || r+=("update=no")
+    release a rusys v1.2.0; rootfix a rusys >/dev/null
+    KENV="KIWI_UNATTENDED=1" rk update --all >/dev/null 2>&1
+    [[ "$(head -1 /var/lib/kiwi-updater/repos/rusys/.kiwi-installed)" == "$(git -C /tmp/kt-work-a-rusys rev-parse 'v1.1.0^{commit}')" ]] &&
+        r+=("timer=signed-only") || r+=("timer=took-unsigned")
+    # what is addressed to the system scope still reaches root's program
+    [[ "$(env -i HOME=/root PATH=/usr/local/bin:/usr/bin:/bin kiwi search x --system 2>&1)" == *"root's part of kiwi"* ]] && r+=("--system=helper") || r+=("--system=tool")
+    # somebody's kiwi run as root with their home is refused
+    install -Dm755 $K $TH/.local/bin/kiwi; chown -R $T $TH/.local
+    env -i HOME=$TH PATH=$STUBS:/usr/bin:/bin bash $TH/.local/bin/kiwi list >/dev/null 2>&1 && r+=("users-kiwi-as-root=ran") || r+=("users-kiwi-as-root=refused")
+    rm -rf /root/.local /root/.config/kiwi-updater /root/.ru-user-ran
+    f() { [[ " ${r[*]} " == *" installed=tool+helper kiwi=own-tool user-app=in-roots-home root-app=direct reads=3/3 update=both timer=signed-only --system=helper users-kiwi-as-root=refused "* ]]; }
+    check RU "${r[*]}" f
+}
+
 t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs passes it to root)
     selffix
     local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
@@ -1660,7 +1703,7 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

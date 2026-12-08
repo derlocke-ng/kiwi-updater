@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .kit import AppInfo
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 APP = "kiwi-updater"  # the folder names: ~/.config/kiwi-updater, ~/.local/share/kiwi-updater
 APP_ID = "eu.kiwinetwork.KiwiUpdater"
 NAME = "Kiwi Apps"

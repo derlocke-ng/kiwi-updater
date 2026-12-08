@@ -199,6 +199,14 @@ run:
   them. Your kiwi reads that file to show you the root part. It no longer
   reads root's git data.
 
+kiwi is a tool for a user, and root's part is its helper. That holds for
+root too: when root installs kiwi for itself (see
+[Install](install.md#install-kiwi)), root's kiwi is the same tool in
+`/root/.local`, and it asks the same helper for anything in the root part,
+without a password. What kiwi refuses is somebody else's kiwi run as root,
+`sudo ~/.local/bin/kiwi`: that file and its lists belong to a user, and root
+would run what they name.
+
 Each part says which *protocol* it speaks, a number that changes only when
 one side has to know about a change in the other. Two different versions
 with the same protocol work together, and kiwi says nothing. kiwi warns only

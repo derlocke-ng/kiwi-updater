@@ -119,6 +119,14 @@ main() {
         esac
     done
     (( want_system )) && args=(--with-system "${args[@]}")
+    # Run by root itself, not through sudo or pkexec for somebody: kiwi for
+    # root as a user. Root's helper comes with it (root needs no password, so
+    # manual mode unless a mode was asked for), then the same tool in /root/.local.
+    if [[ $EUID -eq 0 && -z ${SUDO_UID:-} && -z ${PKEXEC_UID:-} ]]; then
+        [[ " ${args[*]} " == *" --with-system="* ]] || args=(--with-system=manual "${args[@]}")
+        args+=(--for-root)
+        echo ":: installing kiwi for root: root's helper, and kiwi itself in $HOME/.local"
+    fi
     exec bash "$DIR/install.sh" install "${args[@]}"
 }
 

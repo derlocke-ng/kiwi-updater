@@ -14,4 +14,14 @@ KIWI_PROTOCOL=@PROTOCOL@
 if [[ $EUID -ne 0 && -x ${HOME:-/nonexistent}/.local/bin/kiwi ]]; then
     exec "$HOME/.local/bin/kiwi" "$@"
 fi
+# Root with a kiwi of its own (installed for root): that one, like any user's.
+# Except what is addressed to the system scope itself (--system, and the
+# helper's --signed-only), which is root's program's to answer.
+if [[ $EUID -eq 0 && -x /root/.local/bin/kiwi ]]; then
+    own=1
+    for a in "$@"; do
+        case "$a" in --system|--signed-only) own=0 ;; --) break ;; esac
+    done
+    (( own )) && exec env HOME=/root /root/.local/bin/kiwi "$@"
+fi
 exec /usr/local/libexec/kiwi-system "$@"

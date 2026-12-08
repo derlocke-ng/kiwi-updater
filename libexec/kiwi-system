@@ -12,7 +12,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.0.0
+KIWI_VERSION=3.1.0
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -23,6 +23,12 @@ KIWI_PROTOCOL=1
 # taken out. Never set from the environment.
 KIWI_SYSTEM=1
 have() { declare -F "$1" >/dev/null; }
+# Which side this process is: 0 in root's program, 1 in the tool people run.
+# Not $EUID: kiwi is a user tool, and root is a user too. Installed for root
+# (get-kiwi.sh run by root), it keeps root's own apps in /root/.local like
+# anybody's, and reaches the system scope through root's program, which root
+# may run without asking. $EUID is asked only where privilege itself matters.
+SIDE=1; (( KIWI_SYSTEM )) && SIDE=0
 
 # systemd system services start without $HOME (set -u would abort at the
 # path definitions below) — root's user-scope paths are never used anyway
@@ -31,6 +37,8 @@ export HOME="${HOME:-/root}"
 # root-owned copy used for system-scope work (installed by 'install.sh --with-system');
 # escalating to it instead of this script means root never executes a user-writable file
 ROOT_KIWI="/usr/local/bin/kiwi"
+# shellcheck disable=SC2034  # only the user side asks root's program
+ROOT_SYS="/usr/local/libexec/kiwi-system"      # root's program itself, since 3.0
 # the catalog install.sh registers for both scopes; keep the two in step
 DEFAULT_CATALOG="https://github.com/derlocke-ng/kiwi-catalog.git"
 
@@ -98,7 +106,7 @@ SS_LOADED=0 SS_HAVE=0
 sys_state_load() {
     (( SS_LOADED )) && return 0
     SS_LOADED=1
-    [[ $EUID -ne 0 && -r $SYS_STATE ]] || return 0
+    [[ $SIDE -ne 0 && -r $SYS_STATE ]] || return 0
     local kind a b c _
     { IFS= read -r kind || true
       [[ $kind == "kiwi-state 1" ]] || return 0
@@ -113,14 +121,14 @@ sys_state_load() {
 }
 # is <dir> one of root's clones that the state file answers for? -> its name
 sys_state_name() { # dir
-    [[ $EUID -ne 0 && $1 == "$SYS_REPOS"/* ]] || return 1
+    [[ $SIDE -ne 0 && $1 == "$SYS_REPOS"/* ]] || return 1
     sys_state_load
     (( SS_HAVE )) || return 1
     local n="${1#"$SYS_REPOS"/}"; n="${n%%/*}"
     [[ -n $n ]] && printf '%s' "$n"
 }
 write_state() { # root only: describe every installed system app
-    [[ $EUID -eq 0 && -d $SYS_REPOS ]] || return 0
+    [[ $SIDE -eq 0 && -d $SYS_REPOS ]] || return 0
     local d n tmp tag key fp
     tmp="$(mktemp "$SYS_DATA_DIR/.state.XXXXXX")" || return 0
     {
@@ -162,7 +170,7 @@ SYS_PREFIX="/usr/local"
 # leaked XDG_CONFIG_HOME was enough to make root run an installer named by a
 # list the calling user can write, and local entries beat catalogs.
 # ---------------------------------------------------------------------------
-if [[ $EUID -eq 0 ]]; then
+if [[ $SIDE -eq 0 ]]; then
     HOME=/root
     USER_CONFIG_DIR=/root/.config/kiwi-updater
     USER_DATA_DIR=/root/.local/share/kiwi-updater
@@ -211,7 +219,7 @@ export GIT_TERMINAL_PROMPT=0
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
 # Root's git, hardened (FIXPLAN-2.4 L2): check every object a remote sends
 # before it is stored, and never run a hook, whatever a clone's config says.
-if [[ $EUID -eq 0 ]]; then
+if [[ $SIDE -eq 0 ]]; then
     export GIT_CONFIG_COUNT=3 \
            GIT_CONFIG_KEY_1=transfer.fsckObjects GIT_CONFIG_VALUE_1=true \
            GIT_CONFIG_KEY_2=core.hooksPath       GIT_CONFIG_VALUE_2=/dev/null
@@ -277,7 +285,7 @@ as_root() {
 # run as root. Refuse one that is not root-owned, or that anyone else can
 # write. Unprivileged runs trust the user's own files as before.
 list_trusted() { # file
-    [[ $EUID -eq 0 ]] || return 0
+    [[ $SIDE -eq 0 ]] || return 0
     local st owner mode
     st="$(stat -c '%u %a' "$1" 2>/dev/null)" || return 0   # missing: nothing to read
     read -r owner mode <<<"$st"
@@ -299,13 +307,13 @@ prefix_for() { [[ $1 == system ]] && echo "$SYS_PREFIX" || echo "$USER_PREFIX"; 
 # The scopes whose clones this invocation can actually read. Not the same as
 # the --user/--system filter: a listing describes both halves of a dual-scope
 # app whichever one you asked about.
-real_scopes() { [[ $EUID -eq 0 ]] && echo system || echo "user system"; }
+real_scopes() { [[ $SIDE -eq 0 ]] && echo system || echo "user system"; }
 
-catalogs_dir() { [[ $EUID -eq 0 ]] && echo "$SYS_DATA_DIR/catalogs" || echo "$USER_DATA_DIR/catalogs"; }
+catalogs_dir() { [[ $SIDE -eq 0 ]] && echo "$SYS_DATA_DIR/catalogs" || echo "$USER_DATA_DIR/catalogs"; }
 
 catalog_urls() {
     local f files=()
-    [[ $EUID -eq 0 ]] && files=("$SYS_CATALOGS") || files=("$USER_CATALOGS" "$SYS_CATALOGS")
+    [[ $SIDE -eq 0 ]] && files=("$SYS_CATALOGS") || files=("$USER_CATALOGS" "$SYS_CATALOGS")
     for f in "${files[@]}"; do
         [[ -r $f ]] && list_trusted "$f" && grep -Ev '^[[:space:]]*(#|$)' "$f" 2>/dev/null
     done | sort -u
@@ -348,7 +356,7 @@ valid_catalog_urls() {
 #     left to first use;
 #   - not pinned and unsigned: followed, with a note in `kiwi doctor`.
 catalog_pin() { # url -> the pin file for this catalog, in this process's scope
-    local sc=user; [[ $EUID -eq 0 ]] && sc=system
+    local sc=user; [[ $SIDE -eq 0 ]] && sc=system
     echo "$(signers_dir "$sc")/catalogs/$(dir_name "$1")"
 }
 
@@ -429,7 +437,7 @@ sync_catalogs() {
 # ---------------------------------------------------------------------------
 
 # where we clone purely to READ a manifest (never to execute a system install)
-meta_dir() { [[ $EUID -eq 0 ]] && echo "$SYS_REPOS" || echo "$USER_REPOS"; }
+meta_dir() { [[ $SIDE -eq 0 ]] && echo "$SYS_REPOS" || echo "$USER_REPOS"; }
 
 # every entry we know about, in precedence order and NOT deduped:
 # "source<TAB>url<TAB>opts", source being the list file it came from.
@@ -443,7 +451,7 @@ app_entries_raw() {
     local f url opts c lists=("$USER_LIST" "$SYS_LIST")
     # as root there is no user scope: never resolve an app name from a list the
     # calling user could write
-    [[ $EUID -eq 0 ]] && lists=("$SYS_LIST")
+    [[ $SIDE -eq 0 ]] && lists=("$SYS_LIST")
     for f in "${lists[@]}"; do
         [[ -r $f ]] || continue
         list_trusted "$f" || continue
@@ -467,7 +475,7 @@ app_entries_raw() {
             # ref=/branch= honoured, a compromised catalog could move what root
             # runs to an old, vulnerable release or to any branch on the next
             # passwordless update (FIXPLAN-2.4 M1). Root's own list still pins.
-            [[ $EUID -eq 0 ]] && opts="$(strip_ref_opts "${opts:-}")"
+            [[ $SIDE -eq 0 ]] && opts="$(strip_ref_opts "${opts:-}")"
             printf '%s\t%s\t%s\n' "${c}apps.list" "$url" "${opts:-}"
         done < <(grep -Ev '^[[:space:]]*(#|$)' "${c}apps.list" 2>/dev/null || true)
     done
@@ -835,7 +843,7 @@ root_usable() { # url
 
 entry_ok() { # url opts
     valid_url "$1" || return 1
-    [[ $EUID -eq 0 ]] || return 0
+    [[ $SIDE -eq 0 ]] || return 0
     root_usable "$1"
 }
 
@@ -1005,7 +1013,7 @@ app_name() { # scope url -> manifest NAME if cloned, else dir name
 }
 
 is_installed() { # scope url
-    if [[ $1 == system && $EUID -ne 0 ]]; then
+    if [[ $1 == system && $SIDE -ne 0 ]]; then
         sys_state_load
         if (( SS_HAVE )); then [[ -n ${SS_COMMIT[$(dir_name "$2")]:-} ]]; return; fi
     fi
@@ -1297,7 +1305,7 @@ pkg_hint() { # need... -> "the command that installs them on this machine"
 # ---------- settings ---------------------------------------------------------
 # One key=value file per scope: ~/.config/kiwi-updater/settings for you,
 # /etc/kiwi-updater/settings for root (root reads nothing a user can write).
-settings_file() { [[ $EUID -eq 0 ]] && echo "$SYS_CONFIG_DIR/settings" || echo "$USER_CONFIG_DIR/settings"; }
+settings_file() { [[ $SIDE -eq 0 ]] && echo "$SYS_CONFIG_DIR/settings" || echo "$USER_CONFIG_DIR/settings"; }
 setting() { # key default -> value
     local f v=""; f="$(settings_file)"
     if [[ -r $f ]] && list_trusted "$f"; then
@@ -1309,7 +1317,7 @@ setting() { # key default -> value
     esac
 }
 cmd_config() { # [key [value]]   (--system: root's settings)
-    if [[ $SCOPE_FILTER == system && $EUID -ne 0 ]]; then
+    if [[ $SCOPE_FILTER == system && $SIDE -ne 0 ]]; then
         as_root_kiwi config --system -- "$@"
         return
     fi
@@ -1610,7 +1618,7 @@ sync_repo() { # scope url opts -> clones + checks out the target ref, echoes rep
     git_net -C "$dir" fetch --quiet --tags origin || { warn "fetch failed: $url"; return 1; }
     # the release is checked before it is even checked out (H4, V2); 2 = refused.
     # The system scope is checked by root itself, never by the user side.
-    if [[ $scope == user || $EUID -eq 0 ]]; then
+    if [[ $scope == user || $SIDE -eq 0 ]]; then
         release_trusted "$scope" "$dir" "$url" "$tref" "$sha" "$opts" || return 2
     fi
     checkout_target "$dir" "$sha" || { warn "cannot check out $sha in $dir"; return 1; }
@@ -1904,8 +1912,8 @@ release_trusted() { # scope dir url tref sha opts -> may this scope check out <s
 cmd_trust() { # [--system] <app>: forget the pinned key; the next authenticated install/update pins anew
     [[ $# -eq 1 ]] || die "usage: kiwi trust [--system] <app>"
     local scope=user
-    [[ $SCOPE_FILTER == system || $EUID -eq 0 ]] && scope=system
-    if [[ $scope == system && $EUID -ne 0 ]]; then
+    [[ $SCOPE_FILTER == system || $SIDE -eq 0 ]] && scope=system
+    if [[ $scope == system && $SIDE -ne 0 ]]; then
         as_root_kiwi trust --system -- "$1"
         return
     fi
@@ -2073,7 +2081,7 @@ collect_targets() { # all|names...
 dispatch_here() { # verb hold   (sets rc in dispatch)
     local verb="$1" hold="$2" i url opts t sha
     for i in "${!T_URL[@]}"; do
-        [[ ${T_SCOPE[$i]} == system && $EUID -ne 0 ]] && continue
+        [[ ${T_SCOPE[$i]} == system && $SIDE -ne 0 ]] && continue
         url="${T_URL[$i]}"; opts="${T_OPTS[$i]}"
         if (( hold )) && [[ ${T_SCOPE[$i]} == user ]] && is_installed system "$url"; then
             t="$(remote_target "$url" "$opts" || true)"; sha="${t%%$'\t'*}"
@@ -2105,7 +2113,7 @@ dispatch() { # verb extra_flag
     local verb="$1" i had_user=0 sys_names=() rc_pre=0
     for i in "${!T_URL[@]}"; do
         [[ ${T_SCOPE[$i]} == user ]] && had_user=1
-        [[ ${T_SCOPE[$i]} == system && $EUID -ne 0 ]] || continue
+        [[ ${T_SCOPE[$i]} == system && $SIDE -ne 0 ]] || continue
         # Updating or removing something requires it to be there in the first
         # place. The default catalog lists an app with SCOPES=user system, so
         # collecting every system target regardless meant a plain `kiwi update`
@@ -2154,7 +2162,7 @@ dispatch() { # verb extra_flag
     fi
 
     if (( had_user )); then acquire_lock user; fi
-    if [[ $EUID -eq 0 ]]; then acquire_lock system; fi
+    if [[ $SIDE -eq 0 ]]; then acquire_lock system; fi
 
     local rc=$rc_pre
     UPDATED=()
@@ -2163,7 +2171,7 @@ dispatch() { # verb extra_flag
     # talking to an old root half (its daemon). Install and uninstall keep the
     # order: nothing is running yet that could disagree.
     local root_first=0
-    [[ $verb == update && $EUID -ne 0 && ${#sys_names[@]} -gt 0 ]] && root_first=1
+    [[ $verb == update && $SIDE -ne 0 && ${#sys_names[@]} -gt 0 ]] && root_first=1
     (( root_first )) || dispatch_here "$verb" 0
 
     # System UPDATES go through a fixed-purpose root wrapper when present:
@@ -2185,11 +2193,11 @@ dispatch() { # verb extra_flag
     # update --force app` forced the user half and quietly did a plain update
     # as root. With any such flag, ask for root directly instead.
     local sys_wrapper=/usr/local/libexec/kiwi-system-update
-    if [[ $verb == update && ${#sys_names[@]} -gt 0 && $EUID -ne 0 && -x $sys_wrapper &&
+    if [[ $verb == update && ${#sys_names[@]} -gt 0 && $SIDE -ne 0 && $EUID -ne 0 && -x $sys_wrapper &&
           ${#extra[@]} -gt 0 ]]; then
         info "${extra[*]} cannot go through the passwordless wrapper — asking for root directly"
     fi
-    if [[ $verb == update && ${#sys_names[@]} -gt 0 && $EUID -ne 0 && -x $sys_wrapper &&
+    if [[ $verb == update && ${#sys_names[@]} -gt 0 && $SIDE -ne 0 && $EUID -ne 0 && -x $sys_wrapper &&
           ${#extra[@]} -eq 0 ]]; then
         # Ask for exactly the apps that were requested. The wrapper validates
         # each name against the root-owned system list and refuses anything
@@ -2203,6 +2211,12 @@ dispatch() { # verb extra_flag
         fi
     fi
 
+    if [[ ${#sys_names[@]} -gt 0 && ${KIWI_UNATTENDED:-0} == 1 && $EUID -eq 0 ]]; then
+        # root's own timer: no password to wait for, and no more than the
+        # helper would do for anyone else — signed releases only
+        as_root_kiwi "$verb" --system --quiet --signed-only -- "${sys_names[@]}" 9>&- || rc=1
+        sys_names=()
+    fi
     if [[ ${#sys_names[@]} -gt 0 && ${KIWI_UNATTENDED:-0} == 1 ]]; then
         # The background timer: never prompt, never hang on a dialog nobody is
         # there to answer. Without the passwordless wrapper (manual mode, or it
@@ -2250,7 +2264,7 @@ dispatch() { # verb extra_flag
     write_state
 
     (( had_user )) && sync_app_folder
-    [[ $verb == update && $EUID -ne 0 ]] && note_root_skew
+    [[ $verb == update && $SIDE -ne 0 ]] && note_root_skew
     return $rc
 }
 
@@ -2404,7 +2418,7 @@ cmd_list() {
 deps_missing() { # "a b c" [scope] -> missing ones
     local scope="${2:-}" d out=()
     if [[ -z $scope ]]; then
-        if [[ $EUID -eq 0 ]]; then scope=system; else scope=user; fi
+        if [[ $SIDE -eq 0 ]]; then scope=system; else scope=user; fi
     fi
     split_words "${1:-}"                     # manifest data: no globbing
     # sbin too for the user scope: openSUSE keeps nft, ip & co. there, off
@@ -2550,7 +2564,7 @@ ref_exists() { # url ref
 pin_apply() { # app value   ("" clears the pin)
     local app="$1" val="${2:-}" scope=user f line url opts rc=0
     [[ $SCOPE_FILTER == system ]] && scope=system
-    if [[ $scope == system && $EUID -ne 0 ]]; then
+    if [[ $scope == system && $SIDE -ne 0 ]]; then
         if [[ -n $val ]]; then as_root_kiwi pin --system "$app" "$val" 9>&-
         else                   as_root_kiwi unpin --system "$app" 9>&-
         fi
@@ -2729,7 +2743,7 @@ $(root_skew_advice "$have")"
     # /var/lib: installed or not, which commit, whether an update is due. A
     # root umask of 077 makes those clones unreadable, and then every system
     # app looks not-installed from here with nothing saying why.
-    if [[ $EUID -ne 0 && -d $SYS_REPOS ]]; then
+    if [[ $SIDE -ne 0 && -d $SYS_REPOS ]]; then
         if [[ ! -r $SYS_REPOS || ! -x $SYS_REPOS ]]; then
             _bad "$SYS_REPOS is not readable by users, so system apps look not-installed from here.
   sudo chmod 755 $SYS_DATA_DIR $SYS_REPOS"
@@ -2797,7 +2811,7 @@ $(root_skew_advice "$have")"
     if ! command -v systemctl >/dev/null 2>&1; then
         _note "no systemctl here, so nothing to check"
     else
-        if [[ $EUID -ne 0 ]]; then
+        if [[ $SIDE -ne 0 ]]; then
             if [[ "$(systemctl --user is-enabled kiwi-updater.timer 2>/dev/null || true)" == enabled ]]; then
                 _good "user timer is enabled"
             else
@@ -2866,12 +2880,12 @@ expected https://… or an absolute path to a local repo (http:// is refused: an
     # There is no useful root "user" list: `kiwi add <url>` from a root shell
     # means the system list, or it means nothing at all. It used to write to
     # /root/.config, which no scope ever reads back.
-    if [[ $EUID -eq 0 && $scope == user ]]; then
+    if [[ $SIDE -eq 0 && $scope == user ]]; then
         scope=system
         info "running as root — adding to the system list"
     fi
     f="$(list_file "$scope")"
-    if [[ $scope == system && $EUID -ne 0 ]]; then
+    if [[ $scope == system && $SIDE -ne 0 ]]; then
         # the one step that decides what root may install (D4): name it
         info "registering for root: $url"
         info "  root will run this repo's installer, and update it without asking again"
@@ -2906,8 +2920,8 @@ expected https://… or an absolute path to a local repo (http:// is refused: an
             # root reads only the system file (catalog_urls), so as root that
             # is the one to write — the user file under /root was never read
             local f="$USER_CATALOGS"
-            [[ $SCOPE_FILTER == system || $EUID -eq 0 ]] && f="$SYS_CATALOGS"
-            if [[ $f == "$SYS_CATALOGS" && $EUID -ne 0 ]]; then
+            [[ $SCOPE_FILTER == system || $SIDE -eq 0 ]] && f="$SYS_CATALOGS"
+            if [[ $f == "$SYS_CATALOGS" && $SIDE -ne 0 ]]; then
             as_root_kiwi catalog add "$url" --system
                 return
             fi
@@ -2962,8 +2976,8 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             # root reads only the system file (catalog_urls), so as root that
             # is the one to write — the user file under /root was never read
             local f="$USER_CATALOGS"
-            [[ $SCOPE_FILTER == system || $EUID -eq 0 ]] && f="$SYS_CATALOGS"
-            if [[ $f == "$SYS_CATALOGS" && $EUID -ne 0 ]]; then
+            [[ $SCOPE_FILTER == system || $SIDE -eq 0 ]] && f="$SYS_CATALOGS"
+            if [[ $f == "$SYS_CATALOGS" && $SIDE -ne 0 ]]; then
             as_root_kiwi catalog remove "$url" --system
                 return
             fi
@@ -2977,7 +2991,7 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             # forget a catalog's pinned key (V3); its next signed commit pins anew
             local which="${1:-}" u3 f3 found=""
             [[ -n $which ]] || die "usage: kiwi catalog trust <name|git-url> [--system]"
-            if [[ ($SCOPE_FILTER == system) && $EUID -ne 0 ]]; then
+            if [[ ($SCOPE_FILTER == system) && $SIDE -ne 0 ]]; then
                 as_root_kiwi catalog trust "$which" --system
                 return
             fi
@@ -3051,6 +3065,19 @@ done
 # `kiwi pkg-hint <need>…`: the same hints for install.sh and the apps' installers
 if [[ $CMD == pkg-hint ]]; then pkg_hint ${ARGS[@]+"${ARGS[@]}"}; exit 0; fi
 
+# The tool people run, run by root: fine when it is root's own (installed for
+# root, in root's home). Not a file somebody else can write, and not with
+# somebody else's home: that is `sudo ~/.local/bin/kiwi`, and root would run
+# an installer named by a list that user can write.
+if (( ! KIWI_SYSTEM )) && [[ $EUID -eq 0 ]]; then
+    _self="$(realpath -e -- "$0" 2>/dev/null || echo "$0")"
+    if [[ "$(stat -c %u -- "$_self" 2>/dev/null)" != 0 || "$(stat -c %u -- "$HOME" 2>/dev/null)" != 0 ]]; then
+        die "this kiwi or its home ($HOME) is not root's, so root will not run it.
+  Run kiwi as yourself; it asks for root when it needs it. To use kiwi as root:
+  sudo kiwi <command>, or install it for root (run get-kiwi.sh as root)."
+    fi
+fi
+
 # Root's program does root's work and nothing else (R2).
 if (( KIWI_SYSTEM )); then
     case "$CMD" in
@@ -3066,7 +3093,8 @@ if (( KIWI_SYSTEM )); then
                      "  install|update|uninstall <app>, add, catalog, pin, unpin, trust, config, list, doctor, sync" \
                      "Everything else (search, info, diff, check, the app itself) is your own kiwi."
                  exit 0 ;;
-        *) die "'$CMD' is not something root's part of kiwi does — run it as yourself: kiwi $CMD" ;;
+        *) die "'$CMD' is not something root's part of kiwi does. Run it as yourself: kiwi $CMD
+  (to use all of kiwi as root, install it for root: run get-kiwi.sh as root)" ;;
     esac
 fi
 
@@ -3093,7 +3121,7 @@ case "$CMD" in install|update|self-update) GUI_STACK="$(gui_available)" ;; esac
 # the user can write is one where the cache could be swapped (L1).
 case "$CMD" in
     list|check|install|update|self-update|diff|pin|info|show)
-        if [[ $EUID -eq 0 ]]; then LSR_DIR="$(mktemp -d /tmp/kiwi-lsr.XXXXXX)" || LSR_DIR=""
+        if [[ $SIDE -eq 0 ]]; then LSR_DIR="$(mktemp -d /tmp/kiwi-lsr.XXXXXX)" || LSR_DIR=""
         else LSR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kiwi-lsr.XXXXXX")" || LSR_DIR=""; fi
         [[ -n $LSR_DIR ]] && trap 'rm -rf "$LSR_DIR"' EXIT ;;
 esac
@@ -3126,7 +3154,7 @@ case "$CMD" in
                  # from an older user-side kiwi, but only as a check that
                  # root already lists that URL — it records nothing.
                  sync_catalogs
-                 if [[ $EUID -eq 0 ]]; then
+                 if [[ $SIDE -eq 0 ]]; then
                      for from_url in ${FROM_URLS[@]+"${FROM_URLS[@]}"}; do
                          valid_url "$from_url" && root_knows "$from_url" ||
                              die "root installs only sources it already lists: '$from_url'

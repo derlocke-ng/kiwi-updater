@@ -73,6 +73,24 @@ updates the user part once root's timer has updated the root part.
 `--with-system=timer` switch again. Each is one command and can be run at any
 time.
 
+**Only as root.** On a machine where you work as root and have no other
+account, run the same line as root (logged in as root, not through `sudo`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash
+```
+
+Root then gets kiwi like any user does: the tool in `/root/.local/bin`, root's
+own apps in `/root/.local`, root's lists in `/root/.config/kiwi-updater`.
+Root's part is installed with it, in manual mode, because root needs no
+password and so no passwordless helper. `kiwi` on root's command line starts
+root's own kiwi, also when `/root/.local/bin` is not on the PATH, and every
+command works: `kiwi search`, `kiwi info`, `kiwi install <app>`. Apps with a
+root part are installed by root's part, without a prompt.
+
+This is the unusual case. On a desktop, install kiwi as yourself; `sudo kiwi`
+is then root's part alone, which installs, updates, removes and lists.
+
 `get-kiwi.sh` clones kiwi-updater, checks that the newest release is signed by
 kiwi-updater's release key, and runs that release's `install.sh`. It refuses a
 release that is not signed by that key. See [Security](security.md).

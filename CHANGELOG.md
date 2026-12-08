@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 2.11.0 — unreleased
+## 2.11.0 — 2026-12-09
 
 - **Timer mode, for machines nobody logs in to.** In auto mode, root parts
   update from your own timer through a helper that polkit lets an admin run

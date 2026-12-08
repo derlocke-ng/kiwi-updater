@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 2.9.1 — unreleased
+## 2.9.1 — 2026-12-08
 
 - **Security: a signed tag counts only as the release it names.** git checks
   the signature on a tag object, not the name the tag was fetched under. So a

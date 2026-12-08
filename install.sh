@@ -40,6 +40,10 @@ CLI_ONLY=0
 #   manual  root-owned kiwi and lists only — no wrapper, no polkit rule. Every
 #           change to the system scope asks for a password, and your timer
 #           leaves system halves for your next interactive `kiwi update`.
+#   timer   manual plus one root timer (FIXPLAN-2.10 R3, decision D9), for
+#           machines where no admin is logged in: kiwi-updater-root.timer runs
+#           `kiwi update --all --system --signed-only` as root. No wrapper, no
+#           polkit rule: nothing a user process can trigger.
 # Empty means "keep what the machine has" (auto on a fresh install).
 SYSTEM_MODE=""
 for arg in "${@:2}"; do
@@ -48,6 +52,7 @@ for arg in "${@:2}"; do
         --with-system)        WITH_SYSTEM=1 ;;
         --with-system=auto)   WITH_SYSTEM=1; SYSTEM_MODE=auto ;;
         --with-system=manual) WITH_SYSTEM=1; SYSTEM_MODE=manual ;;
+        --with-system=timer)  WITH_SYSTEM=1; SYSTEM_MODE=timer ;;
         --cli-only)           CLI_ONLY=1 ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
@@ -302,7 +307,7 @@ register_self() { # list-file repos-dir
 }
 
 system_present() {
-    [[ -x "$SYS_BIN/kiwi" || -f "$SYS_UNIT_DIR/kiwi-updater-system.timer" ]]
+    [[ -x "$SYS_BIN/kiwi" || -f "$SYS_UNIT_DIR/kiwi-updater-system.timer" || -f "$SYS_UNIT_DIR/kiwi-updater-root.timer" ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -557,13 +562,33 @@ root_install() {
     rm -f "$SYS_UNIT_DIR/kiwi-updater-system.service" "$SYS_UNIT_DIR/kiwi-updater-system.timer"
     systemctl daemon-reload 2>/dev/null || true
 
-    if [[ $mode == manual ]]; then
-        # Nothing of kiwi's runs as root unless an admin types a password: no
-        # wrapper, no polkit rule. Remove them if a previous auto install left
-        # them, so switching modes is one command.
+    # The root timer belongs to timer mode only (R3); any other mode removes it,
+    # so switching modes is one command in every direction.
+    if [[ $mode != timer && -e "$SYS_UNIT_DIR/kiwi-updater-root.timer" ]]; then
+        systemctl disable --now kiwi-updater-root.timer 2>/dev/null || true
+        rm -f "$SYS_UNIT_DIR/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.timer"
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    if [[ $mode == manual || $mode == timer ]]; then
+        # Nothing of kiwi's runs as root unless an admin types a password, or
+        # root's own timer starts it: no wrapper, no polkit rule. Remove them
+        # if a previous auto install left them.
         rm -f /usr/local/libexec/kiwi-system-update /etc/polkit-1/rules.d/50-kiwi-updater.rules
         systemctl reload polkit 2>/dev/null || true
-        say "manual mode: every system change asks for a password; the timer leaves system halves for your next 'kiwi update'"
+        if [[ $mode == manual ]]; then
+            say "manual mode: every system change asks for a password; the timer leaves system halves for your next 'kiwi update'"
+            return 0
+        fi
+        # Timer mode: one root unit, signed releases only — never more than the
+        # passwordless helper would do. Shorter boot delay than the user timer,
+        # so the root halves move first and the user halves follow (R1).
+        install -Dm644 "$SRC/data/systemd/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.service"
+        install -Dm644 "$SRC/data/systemd/kiwi-updater-root.timer" "$SYS_UNIT_DIR/kiwi-updater-root.timer"
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable --now kiwi-updater-root.timer 2>/dev/null ||
+            say "note: could not enable kiwi-updater-root.timer (no systemd here?)"
+        say "timer mode: root's own timer updates system halves to signed releases; anything else asks for a password"
         return 0
     fi
 
@@ -584,8 +609,9 @@ root_update() { root_install; }
 
 root_uninstall() {
     say "removing system service and root-owned kiwi"
-    systemctl disable --now kiwi-updater-system.timer 2>/dev/null || true
+    systemctl disable --now kiwi-updater-system.timer kiwi-updater-root.timer 2>/dev/null || true
     rm -f "$SYS_UNIT_DIR/kiwi-updater-system.service" "$SYS_UNIT_DIR/kiwi-updater-system.timer" \
+          "$SYS_UNIT_DIR/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.timer" \
           /etc/polkit-1/rules.d/50-kiwi-updater.rules
     systemctl daemon-reload 2>/dev/null || true
     rm -f "$SYS_BIN/kiwi" /usr/local/libexec/kiwi-system-update \
@@ -618,7 +644,7 @@ if ! { realpath -e / >/dev/null 2>&1 && realpath -m /nope >/dev/null 2>&1 &&
 fi
 
 case "$ACTION" in install|update|uninstall) ;; *)
-    echo "usage: $0 install|update|uninstall [--purge] [--with-system[=auto|manual]] [--cli-only]" >&2; exit 1 ;;
+    echo "usage: $0 install|update|uninstall [--purge] [--with-system[=auto|manual|timer]] [--cli-only]" >&2; exit 1 ;;
 esac
 
 if [[ $EUID -eq 0 ]]; then

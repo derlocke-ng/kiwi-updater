@@ -49,17 +49,19 @@ checkout is missing. Set it up with:
         kiwi-setup "$repo/install.sh" "$@"
 }
 
-# How the system scope was set up (see install.sh): "auto" has a root timer
-# and the passwordless wrapper, "manual" has neither — every system change
-# asks for a password and nothing of kiwi's runs as root unattended.
+# How the system scope was set up (see install.sh): "auto" has the
+# passwordless wrapper your timer uses, "manual" has nothing — every system
+# change asks for a password and nothing of kiwi's runs as root unattended —
+# and "timer" is manual plus a root timer that updates to signed releases only
+# (FIXPLAN-2.10 R3).
 system_mode() { cat /etc/kiwi-updater/mode 2>/dev/null || echo auto; }
 # what the mode means, for people: "auto mode" read like a leftover
 mode_label() {
-    if [[ $(system_mode) == manual ]]; then
-        echo "manual mode: system halves ask for your password"
-    else
-        echo "system halves update without a password"
-    fi
+    case "$(system_mode)" in
+        manual) echo "manual mode: system halves ask for your password" ;;
+        timer)  echo "timer mode: root's own timer updates system halves to signed releases; anything else asks for your password" ;;
+        *)      echo "system halves update without a password" ;;
+    esac
 }
 
 # The root copy is a separate file updated by its own timer, so the two can
@@ -91,6 +93,9 @@ root_skew_advice() { # root_version
             "    curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
     elif [[ $(system_mode) == manual ]]; then
         printf '%s\n' "  manual mode, so nothing updates it unasked. To do it (asks for your password):" \
+            "    kiwi update --system kiwi-updater"
+    elif [[ $(system_mode) == timer ]]; then
+        printf '%s\n' "  root's timer does this on its next run; to do it now (asks for your password):" \
             "    kiwi update --system kiwi-updater"
     else
         printf '%s\n' "  your update timer does this on its next run; to do it now (no password):" \
@@ -2012,6 +2017,13 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
             t="$(remote_target "$url" "$opts" || true)"; sha="${t%%$'\t'*}"
             if [[ -n $sha && " $(outdated_scopes "$url" "$opts" "$sha") " == *" system "* ]]; then
                 local nm; nm="$(app_name user "$url")"
+                # Timer mode: root's own timer moves the root half on its
+                # schedule, and the user half follows on this timer's next run.
+                # That is the intended order, not a problem.
+                if [[ ${KIWI_UNATTENDED:-0} == 1 && $(system_mode) == timer ]]; then
+                    log "${c_dim}$nm: waits for root's timer to update its root half, then follows${c_off}"
+                    continue
+                fi
                 warn "$nm: its root half is not on the new release, so its user half waits too"
                 warn "  (both halves stay on the same version; the root half was refused, failed,"
                 warn "   or needs your password — run: kiwi update $nm)"
@@ -2131,7 +2143,11 @@ dispatch() { # verb extra_flag
         # there to answer. Without the passwordless wrapper (manual mode, or it
         # failed) the system halves wait for the next interactive update — and
         # so do their user halves (R1, decision D7).
-        log "${c_dim}system half of ${sys_names[*]} needs a password — left for your next 'kiwi update'${c_off}"
+        if [[ $(system_mode) == timer ]]; then
+            log "${c_dim}system half of ${sys_names[*]}: root's own timer updates it${c_off}"
+        else
+            log "${c_dim}system half of ${sys_names[*]} needs a password — left for your next 'kiwi update'${c_off}"
+        fi
         sys_names=()
     fi
 
@@ -3052,7 +3068,17 @@ $(root_skew_advice "$have")"
             # wrapper is world-executable, so its presence can be checked from
             # here (the polkit rule itself lives in a root-only directory).
             local wrap=/usr/local/libexec/kiwi-system-update
-            if [[ $(system_mode) == manual ]]; then
+            if [[ $(system_mode) == timer ]]; then
+                if [[ -x $wrap ]]; then
+                    _bad "timer mode, but the passwordless wrapper is still installed.
+  re-run:  install.sh install --with-system=timer"
+                elif [[ "$(systemctl is-enabled kiwi-updater-root.timer 2>/dev/null || true)" == enabled ]]; then
+                    _good "timer mode: root's own timer updates system halves to signed releases"
+                else
+                    _bad "timer mode, but kiwi-updater-root.timer is not enabled.
+  sudo systemctl enable --now kiwi-updater-root.timer"
+                fi
+            elif [[ $(system_mode) == manual ]]; then
                 if [[ -x $wrap ]]; then
                     _bad "manual mode, but the passwordless wrapper is still installed.
   re-run:  install.sh install --with-system=manual"

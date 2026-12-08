@@ -70,6 +70,7 @@ reset() {
     pkill -u $T sleep 2>/dev/null
     rm -rf $TH/.config/kiwi-updater $TH/.config/systemd $TH/.local /etc/kiwi-updater /var/lib/kiwi-updater \
            /root/.config/kiwi-updater /usr/local/bin/kiwi /usr/local/libexec/kiwi-system-update \
+           /etc/systemd/system/kiwi-updater-root.service /etc/systemd/system/kiwi-updater-root.timer \
            $GITROOT $ROOTGIT /tmp/kt-*
     mkdir -p $GITROOT; chown $T $GITROOT; : > $ESC; chmod 666 $ESC
 }
@@ -1485,6 +1486,40 @@ t_R1() { # the two halves of an app move together: root first, the user half wai
     check R1 "${r[*]}" f
 }
 
+t_R3() { # --with-system=timer: manual plus one root timer, signed releases only (R3, D9)
+    selffix
+    local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
+    # a systemctl that logs, and says the root timer is enabled once enabled
+    cat > $STUBS/systemctl <<'EOF'
+#!/bin/sh
+echo "systemctl $*" >> /tmp/kt-systemctl.log
+case "$*" in
+    "enable --now kiwi-updater-root.timer") touch /tmp/kt-root-timer-on ;;
+    "is-enabled kiwi-updater-root.timer") [ -e /tmp/kt-root-timer-on ] && echo enabled ;;
+esac
+exit 0
+EOF
+    chmod +x $STUBS/systemctl
+    rootphase() { env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $src/install.sh install "$@" >/dev/null 2>&1; }
+    local u=/etc/systemd/system/kiwi-updater-root.service t=/etc/systemd/system/kiwi-updater-root.timer r=()
+    rootphase --with-system=timer
+    r+=("mode=$(cat /etc/kiwi-updater/mode 2>/dev/null)")
+    [[ -f $u && -f $t ]] && r+=("units=yes") || r+=("units=no")
+    grep -q -- '--signed-only' $u 2>/dev/null && r+=("signed-only=yes") || r+=("signed-only=no")
+    grep -q 'enable --now kiwi-updater-root.timer' /tmp/kt-systemctl.log 2>/dev/null && r+=("enabled=yes") || r+=("enabled=no")
+    local stray=0; for f in /usr/local/libexec/kiwi-system-update /etc/polkit-1/rules.d/50-kiwi-updater.rules; do
+        [[ -e $f ]] && stray=$((stray+1)); done
+    r+=("helper+polkit=$stray")
+    local doc; doc="$(kr doctor 2>&1)"
+    grep -q 'timer mode: root.s own timer' <<<"$doc" && ! grep -qE 'timer mode, but|wrapper is missing|old root timer' <<<"$doc" &&
+        r+=("doctor=ok") || r+=("doctor=complains")
+    rootphase --with-system=auto
+    [[ ! -e $u && ! -e $t ]] && r+=("auto-removes=yes") || r+=("auto-removes=no")
+    stub_systemctl 0; rm -f /tmp/kt-root-timer-on /tmp/kt-systemctl.log
+    f() { [[ " ${r[*]} " == *" mode=timer units=yes signed-only=yes enabled=yes helper+polkit=0 doctor=ok auto-removes=yes "* ]]; }
+    check R3 "${r[*]}" f
+}
+
 t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs passes it to root)
     selffix
     local src=$TH/checkout; rm -rf $src; cp -r $W $src; chown -R $T $src
@@ -1502,7 +1537,7 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

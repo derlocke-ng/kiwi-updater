@@ -10,7 +10,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=2.9.0
+KIWI_VERSION=2.9.1
 
 # systemd system services start without $HOME (set -u would abort at the
 # path definitions below) — root's user-scope paths are never used anyway
@@ -1569,7 +1569,7 @@ install_one() { # scope url opts
 release_not_older() { # dir url opts -> fails if the target release is older than the installed one
     local re='^v?[0-9]+(\.[0-9]+){0,3}$' cur t tsha tref
     [[ "$(entry_opt "${3:-}" local 0)" == 1 && -n "$(entry_opt "${3:-}" ref "")" ]] && return 0
-    cur="$(git -C "$1" tag --points-at "$(marker_sha "$1")" 2>/dev/null | grep -E "$re" | sort -V | tail -1 || true)"
+    cur="$(release_tags_at "$1" "$(marker_sha "$1")" | tail -1)"
     [[ -n $cur ]] || return 0
     t="$(remote_target "$2" "${3:-}" || true)"
     [[ -n $t ]] || return 0                  # sync_repo reports the unreachable remote
@@ -1618,6 +1618,29 @@ tag_signer() { # dir tag
     printf '%s %s\n' "$kt" "$(printf "$fmt" | base64 -w0)"
 }
 
+# A signed tag counts only as the release its own header names (FIXPLAN-2.10
+# V1, invariant 8). git verify-tag checks the signature on the tag OBJECT, not
+# the name it was fetched under: a ref refs/tags/v9.0.0 can point at the signed
+# object of v1.0.0, and then passes as a signed v9.0.0. Whoever could push a
+# tag, without the key, could move root back to any release ever signed.
+tag_names_itself() { # dir tag
+    local hdr
+    hdr="$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null | sed -n '1,/^$/p')"
+    [[ "$(sed -n 's/^tag //p' <<<"$hdr")" == "$2" ]] &&
+        [[ "$(sed -n 's/^type //p' <<<"$hdr")" == commit ]]
+}
+
+# the release tags at a commit, oldest first: version-shaped, and an annotated
+# one only if it names itself (a lightweight tag has no header to check)
+release_tags_at() { # dir commit
+    local t
+    while read -r t; do
+        [[ -n $t ]] || continue
+        [[ "$(git -C "$1" cat-file -t "refs/tags/$t" 2>/dev/null)" != tag ]] || tag_names_itself "$1" "$t" || continue
+        echo "$t"
+    done < <(git -C "$1" tag --points-at "$2" 2>/dev/null | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | sort -V || true)
+}
+
 key_fp() { # "type base64" -> its SHA256 fingerprint, for people
     ssh-keygen -lf - <<<"$1" 2>/dev/null | awk '{print $2}'
 }
@@ -1651,6 +1674,10 @@ release_trusted() { # dir url tref sha -> may root check out <sha>?
         [[ -s $f ]] && { warn "$name: $tref is not a signed release tag, and its releases are signed — refusing"; return 1; }
         unverified "$name" "$tref is not a release tag"; return
     fi
+    if ! tag_names_itself "$dir" "$tref"; then
+        [[ -s $f ]] && { warn "$name: $tref is the tag of another release, published under a new name — refusing"; return 1; }
+        unverified "$name" "$tref is the tag of another release, published under a new name"; return
+    fi
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         [[ -s $f ]] && { warn "$name: ssh-keygen is missing, so its signed releases cannot be checked — refusing"
                          warn "  $(pkg_hint ssh-keygen)"; return 1; }
@@ -1668,7 +1695,7 @@ release_trusted() { # dir url tref sha -> may root check out <sha>?
         # After `kiwi trust` the admin asked for a new key: never the old one.
         cur=""
         [[ -e $f.reset ]] ||
-            cur="$(git -C "$dir" tag --points-at "$(marker_sha "$dir")" 2>/dev/null | grep -E "$re" | sort -V | tail -1 || true)"
+            cur="$(release_tags_at "$dir" "$(marker_sha "$dir")" | tail -1)"
         if [[ -n $cur ]] && ckey="$(tag_signer "$dir" "$cur")"; then
             pin_signer "$name" "$ckey" "the key of the installed $cur"
         elif (( SIGNED_ONLY )); then

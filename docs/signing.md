@@ -112,6 +112,11 @@ git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v1.2.0
 git push origin v1.2.0
 ```
 
+Make a new signed tag for every release. A new name pointing at an existing
+tag (`git tag v1.3.0 v1.2.0`) carries the old tag's signature, but its own
+header still says `v1.2.0`: kiwi, `kiwi-release` and the release workflow
+refuse it.
+
 `.github/allowed_signers` has one line per key, in ssh-keygen's *ALLOWED
 SIGNERS* format:
 

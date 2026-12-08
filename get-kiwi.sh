@@ -31,6 +31,15 @@ set -euo pipefail
 KIWI_SIGNER='derlocke-ng namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOgQc/J6GUopStnNbqhY0QM/k5krVteKyWj4e6qyZX+r'
 CANONICAL_REPO="https://github.com/derlocke-ng/kiwi-updater.git"
 
+# A signed tag counts only as the release its own header names (FIXPLAN-2.10
+# V1): git verify-tag checks the tag object, not the name it was fetched under.
+tag_names_itself() { # dir tag
+    local hdr
+    hdr="$(git -C "$1" cat-file tag "refs/tags/$2" 2>/dev/null | sed -n '1,/^$/p')"
+    [[ "$(sed -n 's/^tag //p' <<<"$hdr")" == "$2" ]] &&
+        [[ "$(sed -n 's/^type //p' <<<"$hdr")" == commit ]]
+}
+
 # Refuse a release that is not signed by that key: this script is often the
 # first kiwi code on a machine, and the tag it checks out is what then runs.
 verify_release() { # dir tag
@@ -41,6 +50,10 @@ verify_release() { # dir tag
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         echo ":: note: no ssh-keygen, so the release signature is not checked here"
         return 0
+    fi
+    if ! tag_names_itself "$1" "$2"; then
+        echo "error: $2 is the tag of another release, published under a new name — refusing to install it" >&2
+        return 1
     fi
     local f rc=0; f="$(mktemp)"
     printf '%s\n' "$KIWI_SIGNER" > "$f"

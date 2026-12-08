@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.1.0 — unreleased
+## 3.1.0 — 2026-12-09
 
 - **kiwi for root.** kiwi is a tool for a user, with root's part as its
   helper, and root is a user too. Run `get-kiwi.sh` as root (logged in as

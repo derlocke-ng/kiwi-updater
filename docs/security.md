@@ -115,6 +115,15 @@ change them.
 `kiwi info <app>` says who signed the release it would install, and Kiwi Apps
 shows it in the app's details.
 
+### Both parts of an app
+
+When an app has a root part and a user part, kiwi updates the root part
+first. If the root part does not move to the new release, because it was
+refused, failed, or waits for your password, the user part waits too, so the
+two parts always run the same version. kiwi says which app waits, and
+`kiwi update` ends with an error; the timer's run shows as failed. Run
+`kiwi update <app>` yourself to update both.
+
 kiwi-updater itself is checked the same way, and more: `get-kiwi.sh` and the
 root setup refuse a kiwi-updater release that is not signed by its release
 key, before they install anything. Then root pins that key, and the

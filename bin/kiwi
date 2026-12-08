@@ -1999,6 +1999,34 @@ dry_run_plan() { # verb
     return 0
 }
 
+# The targets this process handles itself: the user scope, or everything as
+# root. With hold=1 (an update, after the root halves): a user half whose root
+# half is not on its release waits for it, and that is a failure (decision D7):
+# refused, failed or left for a password, the two halves would differ.
+dispatch_here() { # verb hold   (sets rc in dispatch)
+    local verb="$1" hold="$2" i url opts t sha
+    for i in "${!T_URL[@]}"; do
+        [[ ${T_SCOPE[$i]} == system && $EUID -ne 0 ]] && continue
+        url="${T_URL[$i]}"; opts="${T_OPTS[$i]}"
+        if (( hold )) && [[ ${T_SCOPE[$i]} == user ]] && is_installed system "$url"; then
+            t="$(remote_target "$url" "$opts" || true)"; sha="${t%%$'\t'*}"
+            if [[ -n $sha && " $(outdated_scopes "$url" "$opts" "$sha") " == *" system "* ]]; then
+                local nm; nm="$(app_name user "$url")"
+                warn "$nm: its root half is not on the new release, so its user half waits too"
+                warn "  (both halves stay on the same version; the root half was refused, failed,"
+                warn "   or needs your password — run: kiwi update $nm)"
+                rc=1
+                continue
+            fi
+        fi
+        case "$verb" in
+            install)   install_one   "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
+            update)    update_one    "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
+            uninstall) uninstall_one "${T_SCOPE[$i]}" "$url" "${PURGE:-0}" || rc=1 ;;
+        esac
+    done
+}
+
 dispatch() { # verb extra_flag
     local verb="$1" i had_user=0 sys_names=() rc_pre=0
     for i in "${!T_URL[@]}"; do
@@ -2053,14 +2081,13 @@ dispatch() { # verb extra_flag
 
     local rc=$rc_pre
     UPDATED=()
-    for i in "${!T_URL[@]}"; do
-        [[ ${T_SCOPE[$i]} == system && $EUID -ne 0 ]] && continue
-        case "$verb" in
-            install)   install_one   "${T_SCOPE[$i]}" "${T_URL[$i]}" "${T_OPTS[$i]}" || rc=1 ;;
-            update)    update_one    "${T_SCOPE[$i]}" "${T_URL[$i]}" "${T_OPTS[$i]}" || rc=1 ;;
-            uninstall) uninstall_one "${T_SCOPE[$i]}" "${T_URL[$i]}" "${PURGE:-0}"   || rc=1 ;;
-        esac
-    done
+    # An update does the root halves first (FIXPLAN-2.10 R1): for an app with
+    # both, a new user half (a settings app, a GNOME extension) must not end up
+    # talking to an old root half (its daemon). Install and uninstall keep the
+    # order: nothing is running yet that could disagree.
+    local root_first=0
+    [[ $verb == update && $EUID -ne 0 && ${#sys_names[@]} -gt 0 ]] && root_first=1
+    (( root_first )) || dispatch_here "$verb" 0
 
     # System UPDATES go through a fixed-purpose root wrapper when present:
     # passwordless for local wheel users (polkit exec rule on that one path).
@@ -2102,7 +2129,8 @@ dispatch() { # verb extra_flag
     if [[ ${#sys_names[@]} -gt 0 && ${KIWI_UNATTENDED:-0} == 1 ]]; then
         # The background timer: never prompt, never hang on a dialog nobody is
         # there to answer. Without the passwordless wrapper (manual mode, or it
-        # failed) the system halves simply wait for the next interactive update.
+        # failed) the system halves wait for the next interactive update — and
+        # so do their user halves (R1, decision D7).
         log "${c_dim}system half of ${sys_names[*]} needs a password — left for your next 'kiwi update'${c_off}"
         sys_names=()
     fi
@@ -2131,6 +2159,8 @@ dispatch() { # verb extra_flag
         info "escalating for system apps: ${sys_names[*]}"
         as_root_kiwi "$verb" --system "${sys_names[@]}" "${extra[@]+"${extra[@]}"}" 9>&- || rc=1
     fi
+
+    (( root_first )) && dispatch_here "$verb" 1
 
     if [[ $verb == update && ${#UPDATED[@]} -gt 0 ]]; then
         notify "Apps updated" "$(printf '%s, ' "${UPDATED[@]}" | sed 's/, $//')"

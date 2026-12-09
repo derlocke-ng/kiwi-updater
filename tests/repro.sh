@@ -1747,12 +1747,15 @@ t_BU() { # one update of several apps: root's state is read again after root ran
 
 t_DP() { # packages are offered only when one of them is missing; the scopes warning is about the manifest (3.1.1)
     local r=() o
+    # with sbin on the PATH: Alpine keeps apk there, and without a package
+    # manager in sight nothing is ever offered and both checks pass for nothing
+    kup() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/sbin:/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 bash $K "$@" </dev/null; }
     # DEPENDS names something no package provides; the manifest's package is installed
     mkapp a dphave user
     ( cd /tmp/kt-work-a-dphave && printf 'DEPENDS=kiwi-no-such-command\nPACKAGES=bash\n' >> kiwi.manifest &&
       git commit -qam deps && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
     ku add $GITROOT/a/dphave.git >/dev/null
-    o="$(ku install dphave 2>&1)"
+    o="$(kup install dphave 2>&1)"
     grep -q 'install it:' <<<"$o" && r+=("installed-pkg=offered") || r+=("installed-pkg=not-offered")
     grep -q 'kiwi-no-such-command' <<<"$o" && r+=("missing=said") || r+=("missing=silent")
     # the manifest's package is not installed: that is what the offer is for
@@ -1760,7 +1763,7 @@ t_DP() { # packages are offered only when one of them is missing; the scopes war
     ( cd /tmp/kt-work-a-dpneed && printf 'DEPENDS=kiwi-no-such-command\nPACKAGES=kiwi-no-such-package\n' >> kiwi.manifest &&
       git commit -qam deps && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
     ku add $GITROOT/a/dpneed.git >/dev/null
-    o="$(ku install dpneed 2>&1)"
+    o="$(kup install dpneed 2>&1)"
     grep -q 'kiwi-no-such-package' <<<"$o" && r+=("missing-pkg=offered") || r+=("missing-pkg=not-offered")
     # an app of both scopes, listed by root: its user half is not told its manifest says "system"
     mkapp a dpboth "user system"

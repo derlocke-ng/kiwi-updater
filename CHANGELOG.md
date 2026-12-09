@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.1.1 — unreleased
+## 3.1.1 — 2026-12-09
 
 Three faults seen while installing an app with a root part.
 

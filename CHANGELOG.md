@@ -3,6 +3,32 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.1.1 — unreleased
+
+Three faults seen while installing an app with a root part.
+
+- **An update of several apps no longer holds back the ones that went
+  through.** kiwi read root's record of what is installed once, before the
+  passwordless helper ran, and judged by that copy afterwards. If the helper
+  refused one app (an unsigned release, another key), the user halves of all
+  the others waited too, with "its root half is not on the new release",
+  although root had just updated them. Running `kiwi update <app>` again
+  fixed it. kiwi now reads root's record again after root ran.
+- **A password is asked only for the apps that still need one.** The helper
+  answers for all the apps with one exit code, so one refused app sent every
+  app to the password prompt, the updated ones included. kiwi now names the
+  apps that are left and asks for those.
+- **Packages are offered only when one of them is missing.** With a package
+  list in the manifest, one missing `DEPENDS` word offered the whole list,
+  also when every package in it was installed and the missing word was
+  something no package provides. On Fedora Atomic that was an offer to layer
+  installed packages and reboot. kiwi now leaves out what is installed, and
+  if nothing is left it only names the missing command.
+- **The scopes warning is about the manifest.** For an app that root's list
+  names, installing its user half said "manifest declares SCOPES=system, not
+  user", although the manifest declares both. The warning now compares with
+  what the manifest declares, and stays for a real mismatch.
+
 ## 3.1.0 — 2026-12-09
 
 - **kiwi for root.** kiwi is a tool for a user, with root's part as its

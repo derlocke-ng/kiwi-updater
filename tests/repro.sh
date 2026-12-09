@@ -1700,10 +1700,89 @@ t_K11() { # the root bootstrap works under umask 002 (Ubuntu users; sudo-rs pass
     check K11 "bootstrap under umask 002: fresh ($fresh), repairs a group-writable clone ($repaired, mode $mode)" f
 }
 
+t_BU() { # one update of several apps: root's state is read again after root ran; a password only for what is left (3.1.1)
+    mkapp a good "user system"; resign a good v1.0.0 $KEYA
+    mkapp a bad "user system";  resign a bad v1.0.0 $KEYA
+    mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
+    rootkiwi
+    install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
+    local ug ub n r=(); ug="$(rootfix a good)"; ub="$(rootfix a bad)"
+    printf '%s\n%s\n' "$ug" "$ub" > /etc/kiwi-updater/apps.list
+    ku add "$ug" >/dev/null; ku add "$ub" >/dev/null
+    for n in good bad; do ku install $n --user >/dev/null 2>&1; kr install --system $n >/dev/null 2>&1; done
+    # a pkexec that runs the passwordless helper as root for real, and refuses
+    # everything else, as when nobody types a password
+    rm -f /tmp/kt-pk-req /tmp/kt-pk-rc /tmp/kt-pk-asked; mkfifo /tmp/kt-pk-req /tmp/kt-pk-rc; chmod 666 /tmp/kt-pk-req /tmp/kt-pk-rc
+    ( while read -r line < /tmp/kt-pk-req; do
+          # shellcheck disable=SC2086  # the stub's argv, words on purpose
+          set -- $line
+          if [[ $1 == /usr/local/libexec/kiwi-system-update ]]; then
+              env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$@" >/dev/null 2>&1; echo $? > /tmp/kt-pk-rc
+          else echo "$line" >> /tmp/kt-pk-asked; echo 126 > /tmp/kt-pk-rc; fi
+      done ) & local srv=$!
+    printf '#!/bin/sh\necho "$*" > /tmp/kt-pk-req\nread rc < /tmp/kt-pk-rc\nexit $rc\n' > $STUBS/pkexec; chmod +x $STUBS/pkexec
+    um() { head -1 "$(urepo "$1")/.kiwi-installed" 2>/dev/null; }
+    sm() { head -1 "/var/lib/kiwi-updater/repos/$1/.kiwi-installed" 2>/dev/null; }
+    at() { git -C "/tmp/kt-work-a-$1" rev-parse "$2^{commit}"; }
+    # root takes good's release and refuses bad's (another key)
+    release_signed a good v1.1.0 $KEYA; rootfix a good >/dev/null
+    release_signed a bad v1.1.0 $KEYB;  rootfix a bad >/dev/null
+    ku update --all >/dev/null 2>&1; local rc1=$?
+    [[ $(sm good) == "$(at good v1.1.0)" && $(um good) == "$(at good v1.1.0)" ]] && r+=("good=both-halves") || r+=("good=user-waits")
+    [[ $(um bad) == "$(at bad v1.0.0)" ]] && r+=("bad=waits") || r+=("bad=moved")
+    (( rc1 )) && r+=("rc!=0") || r+=("rc=0")
+    local asked; asked="$(cat /tmp/kt-pk-asked 2>/dev/null)"
+    [[ $asked == *" bad"* && $asked != *" good"* ]] && r+=("password=bad-only") || r+=("password=$(tr '\n' '|' <<<"${asked:-nobody}")")
+    # all of them fine: nobody is asked, everything moves in the one run
+    release_signed a good v1.2.0 $KEYA; rootfix a good >/dev/null; : > /tmp/kt-pk-asked
+    release_signed a bad v1.2.0 $KEYA; rootfix a bad >/dev/null
+    ku update --all >/dev/null 2>&1; local rc2=$?
+    [[ $(um good) == "$(at good v1.2.0)" && $(um bad) == "$(at bad v1.2.0)" && $(sm bad) == "$(at bad v1.2.0)" ]] && r+=("all-fine=all-move") || r+=("all-fine=stuck")
+    [[ $rc2 -eq 0 && ! -s /tmp/kt-pk-asked ]] && r+=("all-fine=quiet") || r+=("all-fine=rc$rc2/asked")
+    kill $srv 2>/dev/null; wait $srv 2>/dev/null
+    printf '#!/bin/sh\necho "$*" >> %s\nexit 126\n' "$ESC" > $STUBS/pkexec; chmod +x $STUBS/pkexec
+    f() { [[ " ${r[*]} " == *" good=both-halves bad=waits rc!=0 password=bad-only all-fine=all-move all-fine=quiet "* ]]; }
+    check BU "${r[*]}" f
+}
+
+t_DP() { # packages are offered only when one of them is missing; the scopes warning is about the manifest (3.1.1)
+    local r=() o
+    # with sbin on the PATH: Alpine keeps apk there, and without a package
+    # manager in sight nothing is ever offered and both checks pass for nothing
+    kup() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/sbin:/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 bash $K "$@" </dev/null; }
+    # DEPENDS names something no package provides; the manifest's package is installed
+    mkapp a dphave user
+    ( cd /tmp/kt-work-a-dphave && printf 'DEPENDS=kiwi-no-such-command\nPACKAGES=bash\n' >> kiwi.manifest &&
+      git commit -qam deps && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
+    ku add $GITROOT/a/dphave.git >/dev/null
+    o="$(kup install dphave 2>&1)"
+    grep -q 'install it:' <<<"$o" && r+=("installed-pkg=offered") || r+=("installed-pkg=not-offered")
+    grep -q 'kiwi-no-such-command' <<<"$o" && r+=("missing=said") || r+=("missing=silent")
+    # the manifest's package is not installed: that is what the offer is for
+    mkapp a dpneed user
+    ( cd /tmp/kt-work-a-dpneed && printf 'DEPENDS=kiwi-no-such-command\nPACKAGES=kiwi-no-such-package\n' >> kiwi.manifest &&
+      git commit -qam deps && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
+    ku add $GITROOT/a/dpneed.git >/dev/null
+    o="$(kup install dpneed 2>&1)"
+    grep -q 'kiwi-no-such-package' <<<"$o" && r+=("missing-pkg=offered") || r+=("missing-pkg=not-offered")
+    # an app of both scopes, listed by root: its user half is not told its manifest says "system"
+    mkapp a dpboth "user system"
+    mkdir -p /etc/kiwi-updater; rootfix a dpboth > /etc/kiwi-updater/apps.list
+    o="$(ku install dpboth --user 2>&1)"
+    grep -q 'manifest declares' <<<"$o" && r+=("scopes-warning=wrong") || r+=("scopes-warning=none")
+    # an app of one scope that your own list puts into the other is still told
+    mkapp a dpsys system
+    ulist "$GITROOT/a/dpsys.git scope=user"
+    o="$(ku install dpsys 2>&1)"
+    grep -q 'manifest declares SCOPES=system, not user' <<<"$o" && r+=("real-mismatch=said") || r+=("real-mismatch=silent")
+    f() { [[ " ${r[*]} " == *" installed-pkg=not-offered missing=said missing-pkg=offered scopes-warning=none real-mismatch=said "* ]]; }
+    check DP "${r[*]}" f
+}
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

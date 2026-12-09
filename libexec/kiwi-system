@@ -12,7 +12,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.1.0
+KIWI_VERSION=3.1.1
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -118,6 +118,14 @@ sys_state_load() {
           esac
       done
     } < "$SYS_STATE"
+}
+# Root just ran (the helper, or with a password): what this process read
+# before is the past. Without this an update of several apps judged every
+# root half by the state from before the helper ran: the user half of an app
+# whose root half had just been updated "waited" for it all the same.
+sys_state_reload() {
+    SS_LOADED=0; SS_HAVE=0; SS_COMMIT=(); SS_URL=()
+    sys_state_load
 }
 # is <dir> one of root's clones that the state file answers for? -> its name
 sys_state_name() { # dir
@@ -1378,6 +1386,18 @@ cmd_package() { # manager command -> package, or nothing
     esac
 }
 
+# Is this package on the machine already? Unknown counts as no.
+pkg_installed() { # manager pkg
+    case "$1" in
+        dnf|rpm-ostree|zypper|transactional)
+            rpm -q --quiet --whatprovides "$2" >/dev/null 2>&1 ;;
+        apt)    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$2" 2>/dev/null)" == installed ]] ;;
+        pacman) pacman -Qq "$2" >/dev/null 2>&1 ;;
+        apk)    apk info -e "$2" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
+    esac
+}
+
 dep_packages() { # repo_dir "cmd …" -> "pkg …" for this machine (empty if unknown)
     local pm key v c p out=() unknown=0
     pm="$(pkg_manager)"; [[ -n $pm ]] || return 0
@@ -1397,7 +1417,14 @@ dep_packages() { # repo_dir "cmd …" -> "pkg …" for this machine (empty if un
     # package names are handed to the package manager: names only, nothing else
     for p in ${out[@]+"${out[@]}"}; do [[ $p =~ ^[A-Za-z0-9][A-Za-z0-9.+_:@-]*$ ]] || return 0; done
     (( unknown )) && [[ -z $v ]] && return 0       # partial answers help nobody
-    echo "${out[*]:-}"
+    # Only what is not installed yet. A manifest's list covers all of DEPENDS,
+    # so one missing word offered the whole list, also when every package in
+    # it was there and the missing word was something no package provides (a
+    # command in the user's ~/.local/bin, looked for as root): on Fedora
+    # Atomic an offer to layer seven installed packages and reboot.
+    local -a need=()
+    for p in ${out[@]+"${out[@]}"}; do pkg_installed "$pm" "$p" || need+=("$p"); done
+    echo "${need[*]:-}"
 }
 
 pkg_install_argv() { # manager pkg… -> PKG_ARGV (the command that installs them)
@@ -1633,7 +1660,10 @@ install_one() { # scope url opts
 
     # The manifest is the authority on which scopes an app needs; this is only
     # a sanity check for a repo that changed its mind since it was listed.
-    local mscopes; mscopes="$(app_scopes "$dir" "$opts")"
+    # Without the entry's scope= filter: the root-owned list's entry carries
+    # one, and with it this said "manifest declares SCOPES=system, not user"
+    # about an app whose manifest declares both.
+    local mscopes; mscopes="$(app_scopes "$dir" "")"
     [[ -n $mscopes && " $mscopes " != *" $scope "* ]] && \
         warn "$(app_name "$scope" "$url"): manifest declares SCOPES=$mscopes, not $scope"
 
@@ -2206,8 +2236,30 @@ dispatch() { # verb extra_flag
         if pkexec "$sys_wrapper" "${sys_names[@]}" 9>&-; then
             sys_names=()
             info "${c_grn}system apps updated${c_off}"
-        else
-            warn "system update wrapper failed — falling back to direct escalation"
+        fi
+        sys_state_reload
+        if [[ ${#sys_names[@]} -gt 0 ]]; then
+            # The helper answers for all the apps with one exit code. One app
+            # it refuses (an unsigned release, another key) used to send every
+            # app to the password prompt, the ones it had just updated
+            # included. Ask only for the ones still behind.
+            local -a left=(); local i3 t3 nm3
+            for i3 in "${!T_URL[@]}"; do
+                [[ ${T_SCOPE[$i3]} == system ]] || continue
+                nm3="$(app_name system "${T_URL[$i3]}")"
+                [[ " ${sys_names[*]} " == *" $nm3 "* ]] || continue
+                t3="$(remote_target "${T_URL[$i3]}" "${T_OPTS[$i3]}" || true)"; t3="${t3%%$'\t'*}"
+                if [[ -n $t3 && " $(outdated_scopes "${T_URL[$i3]}" "${T_OPTS[$i3]}" "$t3") " != *" system "* ]]; then
+                    continue
+                fi
+                left+=("$nm3")
+            done
+            sys_names=(${left[@]+"${left[@]}"})
+            if [[ ${#sys_names[@]} -gt 0 ]]; then
+                warn "not updated without a password: ${sys_names[*]} — asking for root directly"
+            else
+                info "${c_grn}system apps updated${c_off}"
+            fi
         fi
     fi
 
@@ -2253,6 +2305,7 @@ dispatch() { # verb extra_flag
         done
         info "escalating for system apps: ${sys_names[*]}"
         as_root_kiwi "$verb" --system "${sys_names[@]}" "${extra[@]+"${extra[@]}"}" 9>&- || rc=1
+        sys_state_reload
     fi
 
     (( root_first )) && dispatch_here "$verb" 1

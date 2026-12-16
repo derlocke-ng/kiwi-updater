@@ -17,6 +17,10 @@ background — itself included. No accounts, no store, no vendor.
 
 ![Kiwi Apps: fourteen Kiwi Network apps as cards, all up to date](docs/images/kiwi-apps.png)
 
+> [!NOTE]
+> Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release.
+> Mistakes can still happen: please [tell us](https://github.com/derlocke-ng/kiwi-updater/issues).
+
 ## Install
 
 ```bash

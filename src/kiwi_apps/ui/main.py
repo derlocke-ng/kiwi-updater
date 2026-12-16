@@ -251,7 +251,7 @@ def markdown_widget(text, limit=40000):
     block quotes, rules and tables-as-monospace. Colours come from CSS classes
     so they follow the theme instead of being baked into the markup."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
-    para, code, in_code = [], [], False
+    para, code, quote, in_code = [], [], [], False
 
     def label(markup, css=None, mono=False):
         lbl = Gtk.Label(xalign=0, wrap=True, selectable=True, use_markup=True,
@@ -268,6 +268,11 @@ def markdown_widget(text, limit=40000):
             box.append(label(" ".join(para)))
             para.clear()
 
+    def flush_quote():
+        if quote:
+            box.append(label(" ".join(quote), "kiwi-md-quote"))
+            quote.clear()
+
     def flush_code():
         if code:
             lbl = label("<tt>%s</tt>" % esc("\n".join(code)), "kiwi-md-code", mono=True)
@@ -280,6 +285,7 @@ def markdown_widget(text, limit=40000):
     for raw in text[:limit].splitlines():
         if raw.lstrip().startswith("```"):
             flush_para()
+            flush_quote()
             in_code = not in_code
             if not in_code:
                 flush_code()
@@ -288,6 +294,8 @@ def markdown_widget(text, limit=40000):
             code.append(raw)
             continue
         s = raw.strip()
+        if not s.startswith(">"):
+            flush_quote()
         if not s:
             flush_para()
             continue
@@ -303,9 +311,13 @@ def markdown_widget(text, limit=40000):
             lbl.set_margin_top(8 if lvl > 1 else 12)
             box.append(lbl)
             continue
-        if s.startswith(">"):
+        if s.startswith(">"):       # its lines are one text; GitHub's note box ("[!NOTE]") is a quote here
             flush_para()
-            box.append(label(_md_inline(s.lstrip("> ")), "kiwi-md-quote"))
+            said = s.lstrip("> ")
+            if said and not re.fullmatch(r"\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", said):
+                quote.append(_md_inline(said))
+            elif not said:
+                flush_quote()
             continue
         m = re.match(r"[-*+]\s+(.*)", s) or re.match(r"(\d+)[.)]\s+(.*)", s)
         if m:
@@ -323,6 +335,7 @@ def markdown_widget(text, limit=40000):
         para.append(_md_inline(s))
 
     flush_para()
+    flush_quote()
     flush_code()
     return box
 

@@ -1915,7 +1915,9 @@ if [[ -f /tmp/kt-n03-break ]]; then mkdir -p "$KIWI_APP_DIR/.kiwi-installed.tmp"
     mkdir -p /etc/kiwi-updater; rootfix a n3s > /etc/kiwi-updater/apps.list
     kr install --system n3s >/dev/null 2>&1
     release a n3s v2.0.0; rootfix a n3s >/dev/null
-    printf '#!/bin/sh\ncase "$*" in *.state.*) [ -f /tmp/kt-n03-nostate ] && exit 1 ;; esac\nexec /usr/bin/mktemp "$@"\n' > $STUBS/mktemp
+    # the real one by its path: Alpine keeps it in /bin, and $STUBS is first in PATH
+    printf '#!/bin/sh\ncase "$*" in *.state.*) [ -f /tmp/kt-n03-nostate ] && exit 1 ;; esac\nexec %s "$@"\n' \
+        "$(PATH=/usr/bin:/bin command -v mktemp)" > $STUBS/mktemp
     chmod +x $STUBS/mktemp
     touch /tmp/kt-n03-nostate
     kr update --system n3s >/dev/null 2>&1; rc=$?

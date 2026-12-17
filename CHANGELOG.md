@@ -5,6 +5,33 @@ history actually lives.
 
 ## Unreleased
 
+The first part of `fixplan.md`: previews and recovery.
+
+- **`--dry-run` changes nothing, for every command.** The option was read in
+  one place, late. `kiwi catalog remove --dry-run` removed the catalog, `pin`
+  wrote the pin, `config auto-deps yes` changed the setting, and
+  `install --dry-run` left clones behind and moved the cached catalogs. Now
+  `install`, `update`, `uninstall` and `self-update` are previewed in a
+  temporary folder that is removed afterwards: your catalogs, clones, lists
+  and pinned keys stay as they were, no lock is taken and root is not asked.
+  Every other command refuses `--dry-run` and does nothing.
+- **After a failed update, kiwi still describes and removes the release that
+  is installed.** kiwi checks the new release out before its installer runs.
+  When that installer failed, the listing showed the new version as
+  installed, `list --check` offered it over itself, root's state file paired
+  the old commit with the new version, and `kiwi uninstall` ran the new
+  release's script against the old release's files. The checkout now goes
+  back to the installed release when an install or update fails. A run that
+  was killed in between is put right by the next install, update or
+  uninstall of that app, and until then the listing reads the installed
+  release. If that release is no longer in the clone, `uninstall` says so
+  and keeps the clone; `--force` runs the script that is there.
+  What a half-run installer already changed on the machine is not undone.
+- **An install kiwi could not record is a failure.** When the marker file
+  could not be written, kiwi printed "installed" and exited 0. It now says
+  that the installer ran and the record failed, and exits 1. The same holds
+  for root's state file: the run fails, the old file stays whole, and
+  `sudo kiwi state` writes it again without running an installer.
 - A README's note box (GitHub's `> [!NOTE]`) is one quote without its marker.
 
 ## 3.1.1 — 2026-12-09

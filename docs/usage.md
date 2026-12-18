@@ -67,7 +67,7 @@ the catalog drops it. `kiwi list` then shows it with
 | `kiwi install <app>… \| --all` | Install. Also re-installs an installed app. |
 | `kiwi update [<app>…]` | Update the named apps, or everything installed. |
 | `kiwi uninstall <app>… [--purge]` | Remove; `--purge` also removes the app's settings and data. |
-| `kiwi check` | Exit code `10` when updates are available, `0` when not. For scripts. |
+| `kiwi check` | Asks every installed app's source. Exit code `0`: all asked, nothing to update. `10`: updates are available. `1`: no update found, but some app could not be checked. The apps it could not check are named. |
 | `kiwi diff <app>` | Commits, files and installer changes an update would bring. Each part is compared with its own target; exits 1 when a comparison could not be made. |
 | `kiwi pin <app> <tag>` / `kiwi unpin <app>` | Stay on a version / follow releases again. |
 | `kiwi add <git-url>` | Track one repository directly, without a catalog. |
@@ -190,7 +190,10 @@ The install enables one user timer, `kiwi-updater.timer`. It runs
 - In manual mode, the timer leaves all root parts for your next
   `kiwi update`.
 
-There is no root timer.
+There is no root timer, unless you chose timer mode: then root has
+`kiwi-updater-root.timer`, which updates the root parts every six hours, and
+your timer updates the user part of an app after it. See
+[Install](install.md).
 
 Check it with `systemctl --user status kiwi-updater.timer` or `kiwi doctor`.
 
@@ -230,7 +233,20 @@ kiwi also reads these environment variables. Root ignores all of them except
 
 ## For scripts
 
-- `kiwi check` exits `10` when updates are available.
+- `kiwi check` exits `0` when every installed app was asked and none has an
+  update, `10` when updates are available, and `1` when it found no update
+  but could not check every app. With `10`, apps it could not check are
+  named on standard error. An app counts as not checked when its source does
+  not answer, or when a list pins it to a tag or branch the source does not
+  have.
+- `kiwi install` and `kiwi update <app>` exit `1` when an app that was named
+  could not be reached, also when others in the same call went through.
+  `kiwi update` without names (the timer's call) leaves unreachable apps
+  for the next run and exits `0`.
+- `kiwi sync` exits `1` when a catalog or an app's details could not be
+  fetched; the cached copies stay in use. `kiwi catalog add` exits `1` when
+  the catalog was registered but could not be fetched.
+- `kiwi list --no-sync --check` is refused: `--check` asks every source.
 - `kiwi list --porcelain` prints one tab-separated line per app. Fields are
   only ever added at the end, never moved:
 

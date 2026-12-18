@@ -102,8 +102,8 @@ PACKAGES_ZYPPER=nftables iproute2 NetworkManager python3 python3-gobject
 PACKAGES_APK=nftables iproute2 networkmanager python3 py3-gobject3
 ```
 
-If one `DEPENDS` command is missing, kiwi offers the whole list for the
-user's package manager. `PACKAGES=` without a suffix is used when there is no
+If one `DEPENDS` command is missing, kiwi offers the packages of that list
+that are not installed yet, for the user's package manager. `PACKAGES=` without a suffix is used when there is no
 line for that manager. Fedora Atomic systems use `PACKAGES_DNF`, openSUSE Leap
 Immutable uses `PACKAGES_ZYPPER`. Your installer can print the same hint
 itself with `kiwi pkg-hint <command or package>…`.

@@ -624,6 +624,42 @@ class Card(Gtk.Widget):
         Gtk.Widget.do_dispose(self)
 
 
+def run_listing(kiwi, flag, run=subprocess.run):
+    """`kiwi list --porcelain <flag>` -> (stdout, error). error is None only
+    when kiwi ran and exited 0: a timeout, a crash and a non-zero exit are
+    all "this listing says nothing"."""
+    try:
+        p = run([kiwi, "list", "--porcelain", flag], capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=600)
+    except Exception as e:  # noqa: BLE001
+        return "", str(e) or e.__class__.__name__
+    if p.returncode != 0:
+        last = (p.stderr or "").strip().splitlines()
+        return "", last[-1] if last else "kiwi list exited with %d" % p.returncode
+    return p.stdout or "", None
+
+
+def hero_idle_text(unreachable, checking=False):
+    """What the banner says when no update is known. "Up to date" is a claim
+    about every app, so not while the remotes are still being asked, and not
+    when some did not answer."""
+    if checking:
+        return "Checking for updates…"
+    if unreachable:
+        return "%d app%s could not be checked" % (unreachable, "" if unreachable == 1 else "s")
+    return "Everything is up to date"
+
+
+def action_label(status, installed):
+    if status == "update-available":
+        return "Update"
+    if status == "partial":
+        return "Complete install"
+    if status == "unreachable" and installed:
+        return "Check Again"
+    return "Reinstall" if status == "installed" else "Install"
+
+
 def parse_porcelain(text):
     """`kiwi list --porcelain` -> [(line, fields dict)]. Field positions are
     the CLI's contract: append-only, never reordered."""
@@ -943,13 +979,16 @@ class DetailDialog(Adw.Dialog):
 
     def _sync_buttons(self):
         st = self.app["status"]
-        self.action_btn.set_label(
-            "Update" if st == "update-available"
-            else "Complete install" if st == "partial"
-            else "Reinstall" if st == "installed" else "Install")
+        self.action_btn.set_label(action_label(st, self.app.is_installed))
         self.remove_btn.set_visible(self.app.is_installed)
 
     def _on_action(self, *_):
+        if action_label(self.app["status"], self.app.is_installed) == "Check Again":
+            # its source did not answer: asking again is the thing to do, not
+            # an install from a source that cannot be reached
+            self.close()
+            self.win.refresh(check_only=True)
+            return
         self._run("update" if self.app["status"] == "update-available" else "install")
 
     def _run(self, verb):
@@ -2016,30 +2055,43 @@ class Window(Adw.ApplicationWindow):
         scale = self.get_scale_factor()
 
         def listing(flag):
-            try:
-                out = subprocess.run([self.kiwi, "list", "--porcelain", flag],
-                                     capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                     timeout=600).stdout
-            except Exception as e:  # noqa: BLE001
-                out = ""
-                GLib.idle_add(self.append_log, "refresh failed: %s\n" % e)
+            out, err = run_listing(self.kiwi, flag)
             rows = parse_porcelain(out)
             texs = {}
             for line, d in rows:
                 own = app_icon_file(d)
                 if own:
                     texs[line] = icon_texture(own, 46, scale)
-            return rows, texs
+            return rows, texs, err
 
         def worker():
             if not check_only:
-                rows, texs = listing("--no-sync")
-                if rows:
+                rows, texs, err = listing("--no-sync")
+                if rows and not err:
                     GLib.idle_add(self.populate, rows, texs, True)
-            rows, texs = listing("--check")
-            GLib.idle_add(self.populate, rows, texs)
+            rows, texs, err = listing("--check")
+            GLib.idle_add(self._check_listed, rows, texs, err)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _check_listed(self, rows, texs, err):
+        """The answer of `list --check`. A listing that FAILED is not an empty
+        one: it used to reach populate() as zero rows, which emptied the
+        window and said "Everything is up to date" over an error nobody saw.
+        The last good rows stay, the error is shown, and what was queued
+        behind the refresh runs. A listing that worked and is empty still
+        empties the window."""
+        if not err:
+            return self.populate(rows, texs)
+        self.refreshing = False
+        self.set_busy(False, "")
+        self.append_log("refresh failed: %s\n" % err)
+        self.toast("Could not check for updates — showing the last result")
+        n = self.store.get_n_items()
+        self.title.set_subtitle("%d app%s · not checked" % (n, "" if n == 1 else "s"))
+        if self.queue:
+            self._next_job()
+        return False
 
     def populate(self, rows, texs=None, partial=False):
         """Bring the store in line with a fresh listing, touching only what
@@ -2106,7 +2158,8 @@ class Window(Adw.ApplicationWindow):
         else:
             self.hero.add_css_class("plain")
             self.hero_icon.set_from_icon_name(ui_icon("view-grid-symbolic", "view-grid", "applications-other"))
-            self.hero_text.set_label("Everything is up to date")
+            self.hero_text.set_label(hero_idle_text(
+                sum(1 for a in self._all() if a["status"] == "unreachable"), partial))
         self.hero_sub.set_label(
             "%d app%s available · %d installed" % (n, "" if n == 1 else "s", inst))
         self._refilter()

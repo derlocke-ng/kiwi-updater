@@ -291,13 +291,28 @@ has_self_entry() { # list-file -> is any entry a repo called kiwi-updater?
     return 1
 }
 
+# kiwi's own marker: the commit, and whether the desktop parts were installed.
+# It used to be the commit alone, so a --cli-only kiwi lost that choice here:
+# the marker kiwi writes after this script then came from detection, and the
+# next self-update on a desktop installed Kiwi Apps (fixplan N14). An explicit
+# choice is recorded; without one, the line that is there stays.
+self_marker() { # clone
+    local g=""
+    if (( CLI_ONLY )) || [[ ${KIWI_GUI:-} == 0 ]]; then g=0
+    elif [[ ${KIWI_GUI:-} == 1 ]]; then g=1
+    # (|| true: no marker yet is the first install, not an error; pipefail is on)
+    else g="$(sed -n 's/^gui=//p' "$1/.kiwi-installed" 2>/dev/null | head -1 || true)"; fi
+    { git -C "$1" rev-parse HEAD; [[ $g == 0 || $g == 1 ]] && echo "gui=$g"; true; } > "$1/.kiwi-installed.tmp" &&
+        mv -f "$1/.kiwi-installed.tmp" "$1/.kiwi-installed"
+}
+
 register_self() { # list-file repos-dir
     local url
     if [[ $EUID -eq 0 ]]; then
         # Root's self-update source is root's decision (M5): kept if root's
         # list already names one, otherwise the canonical URL (or self-url).
         if has_self_entry "$1"; then
-            [[ -d "$2/kiwi-updater/.git" ]] && git -C "$2/kiwi-updater" rev-parse HEAD > "$2/kiwi-updater/.kiwi-installed"
+            [[ -d "$2/kiwi-updater/.git" ]] && self_marker "$2/kiwi-updater"
             say "self-update source kept (root's list already names it)"
             return 0
         fi
@@ -314,7 +329,7 @@ register_self() { # list-file repos-dir
     if [[ "$(realpath "$SRC")" != "$(realpath -m "$d")" && ! -d "$d/.git" ]]; then
         if [[ $EUID -eq 0 ]]; then rgit clone --quiet -- "$url" "$d"; else git clone --quiet "$url" "$d"; fi
     fi
-    [[ -d "$d/.git" ]] && git -C "$d" rev-parse HEAD > "$d/.kiwi-installed"
+    [[ -d "$d/.git" ]] && self_marker "$d"
     say "self-update registered ($url)"
 }
 

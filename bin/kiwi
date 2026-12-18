@@ -479,29 +479,37 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
 }
 
 # clone/refresh all registered catalog repos (best effort — offline is fine)
+# Best effort, and it says how it went (N12): CATALOGS_STALE are catalogs kiwi
+# goes on reading from the copy it has, CATALOGS_MISSING are registered and
+# have never been fetched, so none of their apps exist yet. Most callers carry
+# on either way, which is right when offline; `kiwi sync` and `kiwi catalog
+# add` are asked for exactly this and used to report success regardless.
+CATALOGS_STALE=(); CATALOGS_MISSING=()
 sync_catalogs() {
     local url _ dir cdir cur new; cdir="$(catalogs_dir)"
+    CATALOGS_STALE=(); CATALOGS_MISSING=()
     while read -r url _; do
         [[ -z $url ]] && continue
         dir="$cdir/$(dir_name "$url")"
         if [[ -d "$dir/.git" ]]; then
             if ! git_net -C "$dir" fetch --quiet origin 2>/dev/null; then
                 warn "catalog sync failed, using cached copy: $url"
-                continue
+                CATALOGS_STALE+=("$url"); continue
             fi
             cur="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
             new="$(git -C "$dir" rev-parse -q --verify origin/HEAD 2>/dev/null || true)"
-            [[ -n $new ]] || { warn "catalog sync failed, using cached copy: $url"; continue; }
-            catalog_trusted "$dir" "$url" "$cur" "$new" || continue
-            git -C "$dir" reset --hard --quiet "$new" 2>/dev/null ||
-                warn "catalog sync failed, using cached copy: $url"
+            [[ -n $new ]] || { warn "catalog sync failed, using cached copy: $url"; CATALOGS_STALE+=("$url"); continue; }
+            catalog_trusted "$dir" "$url" "$cur" "$new" || { CATALOGS_STALE+=("$url"); continue; }
+            git -C "$dir" reset --hard --quiet "$new" 2>/dev/null || {
+                warn "catalog sync failed, using cached copy: $url"; CATALOGS_STALE+=("$url"); }
         else
             mkdir -p "$cdir"
-            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || { warn "cannot fetch catalog: $url"; continue; }
+            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || {
+                warn "cannot fetch catalog: $url"; CATALOGS_MISSING+=("$url"); continue; }
             new="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
             # nothing cached to fall back to: a refused first clone is no catalog
             if ! catalog_trusted "$dir" "$url" "" "$new"; then
-                rm -rf "${dir:?}"
+                rm -rf "${dir:?}"; CATALOGS_MISSING+=("$url")
             fi
         fi
     done < <(valid_catalog_urls)
@@ -834,9 +842,17 @@ sync_all_meta() {
         if (( running >= max )); then wait -n 2>/dev/null || true; running=$((running-1)); fi
     done
     wait
-    info "fetched ${#todo[@]} app(s)"
+    # what was fetched, not what was tried (N12)
+    local got=0; META_MISSING=()
+    for line in "${todo[@]}"; do
+        url="${line%%$'\t'*}"
+        if [[ -d "$(meta_dir)/$(dir_name "$url")/.git" ]]; then got=$((got+1)); else META_MISSING+=("$(dir_name "$url")"); fi
+    done
+    if (( got == ${#todo[@]} )); then info "fetched $got app(s)"
+    else info "fetched $got of ${#todo[@]} app(s); could not reach: ${META_MISSING[*]}"; fi
     return 0
 }
+META_MISSING=()
 
 # ---------------------------------------------------------------------------
 # What is installed is recorded in each scope's own marker, so that is what a
@@ -1813,7 +1829,13 @@ gui_files_probe() {
 #   explicit --cli-only/--gui flag  >  recorded marker (updates keep flavor)
 #   >  auto-detect (GTK4 present?). Never upgrades a cli-only app to gui on
 #   update unless you ask, and never installs gui on a headless box.
+# RUN_GUI: the answer for the app being installed right now, asked ONCE before
+# its installer starts and used again for its marker (N14). An installer may
+# rewrite the marker meanwhile (kiwi's own did, without the gui= line), and
+# the second answer then came from detection instead of from the choice.
+RUN_GUI=""
 effective_gui() { # repo_dir
+    if [[ -n $RUN_GUI ]]; then echo "$RUN_GUI"; return; fi
     if [[ -n $GUI_CHOICE ]]; then echo "$GUI_CHOICE"; return; fi
     local m; m="$(grep -m1 '^gui=' "$1/.kiwi-installed" 2>/dev/null | cut -d= -f2)"
     [[ $m == 0 || $m == 1 ]] && { echo "$m"; return; }
@@ -2001,7 +2023,7 @@ install_one() { # scope url opts
         # kiwi-proxy) is installed first, in this process; what is left in
         # DEPS_MISSING is commands no kiwi app provides, which we can only
         # warn about.
-        ensure_deps "$scope" "$url" "$deps"
+        ensure_deps "$scope" "$url" "$deps" || { back_to_recorded "$dir" "$before"; return 1; }
         miss="${DEPS_MISSING[*]:-}"
         local pkgs=""
         if [[ -n $miss ]]; then
@@ -2024,12 +2046,14 @@ install_one() { # scope url opts
     # set -e does not apply inside a function called on the left of ||, which is
     # exactly how dispatch calls this one. Check the step, or a failed installer
     # gets a marker, a success line and exit 0.
+    RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" "$action" || {
         warn "$(app_name "$scope" "$url"): the $action step failed — not recording it as installed"
-        back_to_recorded "$dir" "$before"
+        back_to_recorded "$dir" "$before"; RUN_GUI=""
         return 1
     }
-    record_installed "$dir" "$(app_name "$scope" "$url")" "$before" || return 1
+    record_installed "$dir" "$(app_name "$scope" "$url")" "$before" || { RUN_GUI=""; return 1; }
+    RUN_GUI=""
     info "${c_grn}$(app_name "$scope" "$url") ${action%e}ed${c_off} (${scope}, $(manifest_get "$dir" VERSION "?"))"
 }
 
@@ -2347,17 +2371,30 @@ update_one() { # scope url opts   (appends to global UPDATED array)
         (( ALL_MODE )) && return 0
         return 1
     fi
-    if [[ "$(local_head "$dir")" == "$before" && ${FORCE:-0} -eq 0 ]]; then
+    # --gui or --cli-only that differs from what is recorded is a request to
+    # run the installer, also on the release that is installed (N14): `kiwi
+    # update --gui app` on a cli-only install said "up to date" and kept gui=0.
+    local regui=0
+    [[ -n $GUI_CHOICE && "$(marker_gui "$scope" "$url")" != "$GUI_CHOICE" ]] && regui=1
+    if [[ "$(local_head "$dir")" == "$before" && ${FORCE:-0} -eq 0 && $regui -eq 0 ]]; then
         log "$name is up to date"
         return 0
     fi
+    RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" update || {
         warn "$name: the update step failed — keeping the recorded version, will retry next run"
-        back_to_recorded "$dir" "$before"
+        back_to_recorded "$dir" "$before"; RUN_GUI=""
         return 1
     }
-    record_installed "$dir" "$name" "$before" || return 1
+    record_installed "$dir" "$name" "$before" || { RUN_GUI=""; return 1; }
+    RUN_GUI=""
     local ver; ver="$(manifest_get "$dir" VERSION "?")"
+    if (( regui )) && [[ "$(local_head "$dir")" == "$before" ]]; then
+        # what the app does with the choice is its installer's: kiwi passes
+        # KIWI_GUI and remembers it, and does not claim files were removed
+        info "${c_grn}$name${c_off} ran its installer again $([[ $GUI_CHOICE == 1 ]] && echo "with its desktop parts" || echo "without its desktop parts (cli-only)"); kiwi keeps that choice for updates"
+        return 0
+    fi
     info "${c_grn}$name updated${c_off} to $ver"
     # with the version, so a notification says which release it was about
     UPDATED+=("$name $ver")
@@ -2461,7 +2498,13 @@ collect_targets() { # all|names...
             done
             continue
         fi
-        dir="$(sync_meta "$url" "$opts")" || { warn "cannot reach $url"; continue; }
+        dir="$(sync_meta "$url" "$opts")" || {
+            warn "cannot reach $url"
+            # Asked for and not done is a failure of this run (N12): one app
+            # out of reach beside a healthy one installed the one and exited 0.
+            # Not for the timer's `update --all`, where offline is routine.
+            [[ $CMD == update || $CMD == self-update ]] && (( ALL_MODE )) || NOT_DONE=1
+            continue; }
         scs="$(effective_scopes "$dir" "$opts" "$url")"
         [[ -z $scs ]] && continue
         for sc in $scs; do
@@ -2478,6 +2521,7 @@ collect_targets() { # all|names...
         # named, installed, and deliberately left alone: that is a failure to
         # do what was asked
         (( unlisted )) && exit 1
+        (( NOT_DONE )) && die "nothing could be reached — nothing was done"
         # named, but none installed: as before, "skipping …", not a failure
         (( skipped )) && exit 0
         die "no apps matched (see 'kiwi list')"
@@ -2921,6 +2965,9 @@ cmd_list() {
             *) die "unknown option: $1" ;;
         esac; shift
     done
+    # --no-sync means "ask nobody", --check means "ask every remote": together
+    # the listing went to the network all the same (N11)
+    (( check && nosync )) && die "--no-sync and --check contradict each other: --check asks every app's source"
     # A catalog registered but never fetched — the default one right after
     # install — listed no apps until something else synced (PORTPLAN K7).
     # Fetch those once; --no-sync (Tab completion) stays offline.
@@ -3202,7 +3249,7 @@ ensure_deps() { # scope url "a b c"
     plan_deps "$scope" "$url" "$3"
     # copies: the installs below recurse into plan_deps and reset the globals
     local -a apps=(${DEP_APPS[@]+"${DEP_APPS[@]}"}) other=(${DEP_ELSEWHERE[@]+"${DEP_ELSEWHERE[@]}"})
-    local -a missing=(${DEPS_MISSING[@]+"${DEPS_MISSING[@]}"})
+    local -a missing=(${DEPS_MISSING[@]+"${DEPS_MISSING[@]}"}) failed=()
     for n in ${other[@]+"${other[@]}"}; do
         warn "$(dir_name "$url") needs $n, which installs in a different scope."
         warn "  install it first:  kiwi install $n"
@@ -3210,14 +3257,29 @@ ensure_deps() { # scope url "a b c"
     for line in ${apps[@]+"${apps[@]}"}; do
         IFS=$'\t' read -r u o <<<"$line"
         if [[ " ${KIWI_DEP_STACK:-} " == *" $(norm_url "$u") "* ]]; then
-            warn "dependency cycle through $(dir_name "$u"); not following it again"
+            # the chain, so it can be found: a needs b needs a
+            local chain="" c
+            for c in ${KIWI_DEP_STACK:-} "$(norm_url "$url")" "$(norm_url "$u")"; do
+                chain="${chain:+$chain needs }$(dir_name "$c")"
+            done
+            warn "these apps need each other: $chain"
+            warn "  $(dir_name "$u") is being installed already; going on with $(dir_name "$url")"
             continue
         fi
         info "$(dir_name "$url") needs $(dir_name "$u") — installing that first"
-        KIWI_DEP_STACK="${KIWI_DEP_STACK:-} $(norm_url "$url")" install_one "$scope" "$u" "$o" ||
-            warn "$(dir_name "$u") did not install, so $(dir_name "$url") may not work"
+        KIWI_DEP_STACK="${KIWI_DEP_STACK:-} $(norm_url "$url")" install_one "$scope" "$u" "$o" || failed+=("$(dir_name "$u")")
     done
     DEPS_MISSING=(${missing[@]+"${missing[@]}"})
+    # An app kiwi was going to install first, and could not: the dependent is
+    # not installed either (N13). It used to get a warning, its own installer,
+    # a marker and exit 0 — a module copied in beside a program that is not
+    # there. A missing plain command is still only a warning: kiwi cannot know
+    # what the installer does about it.
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        warn "$(dir_name "$url") was not installed: it needs ${failed[*]}, which did not install"
+        return 1
+    fi
+    return 0
 }
 
 cmd_info() { # [--porcelain] [--installer] name
@@ -3521,7 +3583,10 @@ cmd_diff() {
 
 cmd_check() {
     sync_catalogs
-    local url opts sc n=0 target tsha tref pre=()
+    local url opts sc n=0 target tsha tref pre=() nm st sref
+    # apps with an update, and apps kiwi could not find out about: by name,
+    # once each, whatever number of their halves is concerned (N11)
+    local -a behind=() unknown=()
     while IFS=$'\t' read -r url opts; do
         [[ -n $url ]] && ! is_orphan "${opts:-}" && is_installed_any "$url" && pre+=("$url")
     done < <(app_entries)
@@ -3532,23 +3597,42 @@ cmd_check() {
         is_installed_any "$url" || continue
         # and not one whose source no list names any more (N07)
         is_orphan "${opts:-}" && continue
+        nm="$(dir_name "$url")"
         target="$(remote_target "$url" "$opts" || true)"
-        IFS=$'\t' read -r tsha tref <<<"$target"
-        [[ -n ${tsha:-} ]] || continue
-        local st sref
-        for sc in $(outdated_scopes "$url" "$opts" "$tsha"); do
+        tsha=""; tref=""
+        [[ -n $target ]] && IFS=$'\t' read -r tsha tref <<<"$target"
+        for sc in $(real_scopes); do
+            is_installed "$sc" "$url" || continue
             [[ -n $SCOPE_FILTER && $sc != "$SCOPE_FILTER" ]] && continue
             # where THIS half is going, which is its own list's business
             st="$(scope_target "$sc" "$url" "$opts" "$tsha" "$tref")"
             sref="${st#*$US}"; sref="${sref%%$US*}"
+            if [[ -z ${st%%$US*} ]]; then
+                [[ " ${unknown[*]:-} " == *" $nm "* ]] || unknown+=("$nm")
+                continue
+            fi
+            [[ "$(marker_sha "$(scope_dir "$sc" "$url")")" == "${st%%$US*}" ]] && continue
             log "${c_ylw}update available:${c_off} $(app_name "$sc" "$url") ($sc) -> ${sref:-$tref}"
             n=$((n+1))
+            [[ " ${behind[*]:-} " == *" $nm "* ]] || behind+=("$nm")
         done
     done < <(app_entries)
+    # "Everything is up to date" is a statement about every app. With a remote
+    # out of reach kiwi said it anyway and exited 0, the same as when it had
+    # asked them all. Now: 0 = all asked, none behind; 10 = updates (and the
+    # apps not asked are named); 1 = no update known, but not all were asked.
+    if [[ ${#unknown[@]} -gt 0 ]]; then
+        warn "could not check ${#unknown[@]} app(s): ${unknown[*]}"
+        warn "  (their source did not answer, or pins a tag or branch it does not have)"
+    fi
     if (( n > 0 )); then
-        notify "Updates available" "$n app(s) can be updated"
-        log "$n update(s) available"
+        notify "Updates available" "${#behind[@]} app(s) can be updated"
+        log "$n update(s) available for ${#behind[@]} app(s)"
         return 10
+    fi
+    if [[ ${#unknown[@]} -gt 0 ]]; then
+        log "no update found, but the check is not complete"
+        return 1
     fi
     log "everything is up to date"
 }
@@ -3868,6 +3952,13 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             echo "$url" >> "$f"
             sync_catalogs
             local cd2; cd2="$(catalogs_dir)/$(dir_name "$url")"
+            # registered is not fetched (N12): without a copy it has no apps yet
+            if [[ ! -d $cd2/.git ]]; then
+                warn "registered $url, but it could not be fetched, so none of its apps are known yet."
+                warn "  kiwi fetches it on the next 'kiwi sync' or 'kiwi list';"
+                warn "  if the address is wrong: kiwi catalog remove $url"
+                return 1
+            fi
             info "added $(catalog_meta "$cd2" NAME "$(dir_name "$url")") — $(catalog_meta "$cd2" DESCRIPTION 'no description')"
             info "its apps now show up in 'kiwi list'"
             ;;
@@ -4168,7 +4259,18 @@ case "$CMD" in
     add)         add_args=(); [[ $SCOPE_FILTER == system ]] && add_args=(--system)
                  cmd_add ${ARGS[@]+"${ARGS[@]}"} ${add_args[@]+"${add_args[@]}"} ;;
     catalog)     cmd_catalog ${ARGS[@]+"${ARGS[@]}"} ;;
-    sync)        sync_catalogs; sync_all_meta; refresh_all_meta; info "catalogs synced" ;;
+    sync)        sync_catalogs; sync_all_meta; refresh_all_meta
+                 # a sync that left something behind says so, and fails (N12)
+                 if (( ${#CATALOGS_STALE[@]} + ${#CATALOGS_MISSING[@]} + ${#META_MISSING[@]} )); then
+                     [[ ${#CATALOGS_STALE[@]} -gt 0 ]] &&
+                         warn "not synced, the cached copy stays in use: ${CATALOGS_STALE[*]}"
+                     [[ ${#CATALOGS_MISSING[@]} -gt 0 ]] &&
+                         warn "never fetched, so their apps are not known: ${CATALOGS_MISSING[*]}"
+                     [[ ${#META_MISSING[@]} -gt 0 ]] &&
+                         warn "apps whose details could not be fetched: ${META_MISSING[*]}"
+                     die "the sync is not complete — run it again when the sources answer"
+                 fi
+                 info "catalogs synced" ;;
     # No implicit --all. `kiwi install` with no arguments installed every app in
     # every registered catalog, running each one's installer — including, on a
     # default install, apps that ask for root. `kiwi update` with no arguments

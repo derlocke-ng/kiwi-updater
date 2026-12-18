@@ -94,6 +94,38 @@ The third part: which release kiwi picks, and what it shows before.
   under two names, `v1.0` wins over `1.0` and `1.0.0` over `1.0`; if they
   are on different commits, kiwi says which one it takes. `install.sh`,
   `get-kiwi.sh` and `kiwi-release` use the same order.
+
+The fourth part: saying what happened.
+
+- **`kiwi check` says "up to date" only when it asked every app.** With a
+  source out of reach it printed "everything is up to date" and exited 0.
+  It now names the apps it could not check and exits 1; with updates it
+  exits 10 as before and names them too. An app pinned to a tag or branch
+  its source does not have counts as not checked. The notification counts
+  apps, not their parts. `kiwi list --no-sync --check` is refused; it went
+  to the network anyway.
+- **Kiwi Apps keeps the last list when a refresh fails.** A failed or
+  timed-out check emptied the window and showed "Everything is up to date".
+  The list now stays, the error is shown, and what was queued runs. The
+  banner says how many apps could not be checked, and an installed app
+  whose source does not answer offers "Check Again", not "Install".
+- **An app that could not be reached makes the run fail.** `kiwi install a
+  b` with `b` out of reach installed `a` and exited 0. `kiwi sync` printed
+  "catalogs synced" when a catalog had failed, and counted the details it
+  tried to fetch, not the ones it got. `kiwi catalog add` of an address
+  that could not be fetched said its apps were available. All three now
+  say what was left out and exit 1. `kiwi update` without names still
+  exits 0 when offline.
+- **An app is not installed when the kiwi app it needs did not install.**
+  The dependent got a warning, its own installer, a marker and exit 0. It
+  is now left alone, also through a chain of dependencies, and installs on
+  the retry. Apps that need each other are both installed, and kiwi names
+  the chain. A missing plain command is still a warning.
+- **`--gui` and `--cli-only` are acted on for the installed release.**
+  `kiwi update --gui <app>` on a cli-only install said "up to date" and
+  kept the old choice. It now runs the installer with the new choice and
+  remembers it. kiwi's own installer no longer drops a `--cli-only` choice
+  from its marker, which made a later self-update install Kiwi Apps.
 - A README's note box (GitHub's `> [!NOTE]`) is one quote without its marker.
 
 ## 3.1.1 — 2026-12-09

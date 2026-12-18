@@ -2173,11 +2173,135 @@ t_N10() { # releases are compared by their numbers, whichever way the tags are w
 }
 
 
+t_N11() { # "up to date" is only said when every app was asked (fixplan N11)
+    local r=() o rc
+    mkapp a n11a user; mkapp a n11b user; mkapp a n11c user
+    ulist $GITROOT/a/n11a.git $GITROOT/a/n11b.git $GITROOT/a/n11c.git
+    ku install n11a n11b n11c >/dev/null 2>&1
+    o="$(ku check 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'everything is up to date' <<<"$o" && r+=("complete=0") || r+=("complete=rc$rc")
+    mv $GITROOT/a/n11b.git $GITROOT/a/n11b.gone          # one source stops answering
+    o="$(ku check 2>&1)"; rc=$?
+    [[ $rc -eq 1 ]] && grep -q 'n11b' <<<"$o" && ! grep -q 'everything is up to date' <<<"$o" && r+=("incomplete=1,named") || r+=("incomplete=rc$rc")
+    release a n11a v2.0.0
+    o="$(ku check 2>&1)"; rc=$?
+    [[ $rc -eq 10 ]] && grep -q 'could not check 1 app(s): n11b' <<<"$o" && r+=("updates=10,named") || r+=("updates=rc$rc")
+    # a pin its source does not have is an app kiwi cannot answer for, too
+    ulist $GITROOT/a/n11a.git $GITROOT/a/n11b.git "$GITROOT/a/n11c.git ref=v9.9.9"
+    o="$(ku check 2>&1)"
+    grep -q 'could not check 2 app(s)' <<<"$o" && r+=("missing-pin=named") || r+=("missing-pin=silent")
+    ku list --no-sync --check >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("both-flags=refused") || r+=("both-flags=taken")
+    f() { [[ " ${r[*]} " == *" complete=0 incomplete=1,named updates=10,named missing-pin=named both-flags=refused "* ]]; }
+    check N11 "${r[*]}" f
+}
+
+t_N12() { # what could not be reached or synced is a failure of the run that was asked for it (fixplan N12)
+    local r=() o rc cat=$GITROOT/c/n12cat.git
+    mkapp a n12ok user; mkapp a n12in user
+    ulist $GITROOT/a/n12ok.git $GITROOT/a/n12gone.git
+    ku install n12ok n12gone >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && -f $(urepo n12ok)/.kiwi-installed ]] && r+=("partial-install=failed,other-done") || r+=("partial-install=rc$rc")
+    ku install n12gone >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("total=failed") || r+=("total=rc0")
+    o="$(ku catalog add $GITROOT/c/nope.git 2>&1)"; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q 'now show up' <<<"$o" && r+=("missing-catalog=said") || r+=("missing-catalog=ok-claimed")
+    ku catalog remove $GITROOT/c/nope.git >/dev/null 2>&1
+    mkcat c n12cat $GITROOT/a/n12in.git
+    ku catalog add $cat >/dev/null 2>&1; ku list >/dev/null 2>&1
+    mv $cat $cat.gone
+    o="$(ku sync 2>&1)"; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -q 'catalogs synced' <<<"$o" && r+=("sync=failed") || r+=("sync=rc$rc")
+    [[ -n "$(ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' '$1=="n12in"')" ]] && r+=("cache=usable") || r+=("cache=lost")
+    mv $cat.gone $cat
+    ulist $GITROOT/a/n12ok.git
+    ku sync >/dev/null 2>&1; rc=$?
+    (( rc == 0 )) && r+=("retry=ok") || r+=("retry=rc$rc")
+    # offline is routine for the timer: an update of everything still exits 0
+    mv $GITROOT/a/n12ok.git $GITROOT/a/n12ok.gone
+    KENV="KIWI_UNATTENDED=1" ku update --all >/dev/null 2>&1; rc=$?
+    (( rc == 0 )) && r+=("update-all-offline=0") || r+=("update-all-offline=rc$rc")
+    f() { [[ " ${r[*]} " == *" partial-install=failed,other-done total=failed missing-catalog=said sync=failed cache=usable retry=ok update-all-offline=0 "* ]]; }
+    check N12 "${r[*]}" f
+}
+
+# n13app name [needs] -> a user app that installs a command of its own name, logs that it
+# ran, and fails while /tmp/kt-n13-fail-<name> is there
+n13app() {
+    mkapp a "$1" user 'echo "'"$1"'" >> /tmp/kt-n13.log
+[[ ! -f /tmp/kt-n13-fail-'"$1"' ]] || exit 1
+mkdir -p "$KIWI_PREFIX/bin"; printf "#!/bin/sh\n" > "$KIWI_PREFIX/bin/'"$1"'"; chmod +x "$KIWI_PREFIX/bin/'"$1"'"'
+    [[ -z ${2:-} ]] || ( cd /tmp/kt-work-a-"$1" && printf 'DEPENDS=%s\n' "$2" >> kiwi.manifest &&
+      git commit -qam dep && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
+}
+
+t_N13() { # an app is not installed when the kiwi app it needs did not install (fixplan N13)
+    local r=() o rc
+    n13app n13dep; n13app n13mid n13dep; n13app n13top n13mid
+    n13app n13x n13y; n13app n13y n13x
+    ulist $GITROOT/a/n13dep.git $GITROOT/a/n13mid.git $GITROOT/a/n13top.git $GITROOT/a/n13x.git $GITROOT/a/n13y.git
+    ran() { grep -qx "$1" /tmp/kt-n13.log 2>/dev/null; }
+    inst() { [[ -f $(urepo "$1")/.kiwi-installed ]]; }
+    touch /tmp/kt-n13-fail-n13dep
+    ku install n13mid >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 ]] && ! ran n13mid && ! inst n13mid && r+=("dep-failed:parent-not-run") || r+=("dep-failed:parent-ran(rc$rc)")
+    rm -f /tmp/kt-n13.log
+    ku install n13top >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 ]] && ! ran n13top && ! ran n13mid && ! inst n13top && r+=("nested:none-run") || r+=("nested:ran(rc$rc)")
+    rm -f /tmp/kt-n13-fail-n13dep
+    ku install n13top >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 ]] && inst n13dep && inst n13mid && inst n13top && r+=("retry=all-three") || r+=("retry=rc$rc")
+    o="$(ku install n13x 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && inst n13x && inst n13y && grep -q 'need each other: n13x needs n13y needs n13x' <<<"$o" &&
+        r+=("cycle=chain-said,both") || r+=("cycle=rc$rc")
+    f() { [[ " ${r[*]} " == *" dep-failed:parent-not-run nested:none-run retry=all-three cycle=chain-said,both "* ]]; }
+    check N13 "${r[*]}" f
+}
+
+t_N14() { # --gui and --cli-only are acted on and remembered, also on the installed release (fixplan N14)
+    local r=() rc d
+    mkapp a n14 user 'echo "$1 gui=$KIWI_GUI" >> /tmp/kt-n14.log
+[[ ! -f /tmp/kt-n14-fail ]] || exit 1'
+    ku add $GITROOT/a/n14.git >/dev/null
+    ku install n14 --cli-only >/dev/null 2>&1; d="$(urepo n14)"
+    mg() { sed -n 's/^gui=//p' "$d/.kiwi-installed"; }
+    last() { tail -1 /tmp/kt-n14.log 2>/dev/null | tr ' ' ','; }
+    n() { wc -l < /tmp/kt-n14.log; }
+    r+=("first:$(mg)")
+    ku update n14 --gui >/dev/null 2>&1; rc=$?
+    r+=("to-gui:rc=$rc,$(last),marker=$(mg)")
+    local before; before="$(n)"
+    ku update n14 --gui >/dev/null 2>&1
+    r+=("same-choice:runs=$(( $(n) - before ))")
+    ku update n14 >/dev/null 2>&1
+    r+=("no-choice:runs=$(( $(n) - before )),marker=$(mg)")
+    touch /tmp/kt-n14-fail
+    ku update n14 --cli-only >/dev/null 2>&1; rc=$?
+    r+=("failed-switch:rc$( ((rc)) && echo '!=0' || echo '=0'),marker=$(mg)")
+    rm -f /tmp/kt-n14-fail
+    ku update n14 --cli-only >/dev/null 2>&1
+    r+=("to-cli:$(last),marker=$(mg)")
+    # kiwi's own marker, as its install.sh writes it during a self-update
+    local w=/tmp/kt-n14-self; rm -rf $w; mkdir -p $w
+    ( cd $w && git init -q && git commit -q --allow-empty -m x )
+    # shellcheck disable=SC2034,SC1090  # read by the function sourced out of install.sh
+    sm() { ( CLI_ONLY=${2:-0}; [[ -n ${1:-} ]] && KIWI_GUI=$1 || unset KIWI_GUI
+             source <(sed -n '/^self_marker() {/,/^}/p' $W/install.sh); self_marker $w; sed -n 's/^gui=//p' $w/.kiwi-installed | tr -d '\n'; echo "/$(wc -l < $w/.kiwi-installed)" ); }
+    r+=("self:none=$(sm)")
+    r+=("cli-only=$(sm "" 1)")
+    r+=("kept=$(sm)")
+    r+=("kept-again=$(sm)")
+    r+=("gui=$(sm 1)")
+    f() { [[ " ${r[*]} " == *" first:0 to-gui:rc=0,update,gui=1,marker=1 same-choice:runs=0 no-choice:runs=0,marker=1 failed-switch:rc!=0,marker=1 to-cli:update,gui=0,marker=0 self:none=/1 cli-only=0/2 kept=0/2 kept-again=0/2 gui=1/2 "* ]]; }
+    check N14 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
-         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10; do run $t; done
+         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

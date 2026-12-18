@@ -2209,9 +2209,8 @@ class Window(Adw.ApplicationWindow):
 
         def on_response(_d, r):
             if r == "register":
-                for u in unknown:
-                    self.run_cli(["add", "--system", "--", u])
-            if r in ("register", "install"):
+                self._register_then(unknown, verb, names)
+            elif r == "install":
                 self.run_action(verb, names, confirmed=True)
         dlg.connect("response", on_response)
         if not self.busy:
@@ -2219,6 +2218,30 @@ class Window(Adw.ApplicationWindow):
             self.title.set_subtitle("%d app%s" % (n, "" if n == 1 else "s"))
         dlg.present(self)
         return False
+
+    def _register_then(self, urls, verb, names):
+        """Register each source for root, then run the action — only when
+        every registration went through. Both used to be queued at once, so
+        a cancelled password prompt still left the install in the queue, and
+        it ran for the part that needed no root."""
+        state = {"left": len(urls), "ok": True}
+
+        def after(rc):
+            self._after_cli(rc)
+            state["left"] -= 1
+            if rc != 0:
+                state["ok"] = False
+            if state["left"]:
+                return
+            if state["ok"]:
+                self.run_action(verb, names, confirmed=True)
+            else:
+                self.toast("Not registered for root, so %s was not %sed"
+                           % (", ".join(names), verb.rstrip("e")))
+
+        for u in urls:
+            self._enqueue(dict(kind="cli", args=["add", "--system", "--", u], after=after),
+                          "add")
 
     def _confirm_uninstall(self, names):
         """Removing a catalog asks first; removing an actual app did not —

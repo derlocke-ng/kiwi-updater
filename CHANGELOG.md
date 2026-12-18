@@ -32,6 +32,38 @@ The first part of `fixplan.md`: previews and recovery.
   that the installer ran and the record failed, and exits 1. The same holds
   for root's state file: the run fails, the old file stays whole, and
   `sudo kiwi state` writes it again without running an installer.
+
+The second part: your part and root's part of an app.
+
+- **Root's program works on the system scope, with or without `--system`.**
+  `sudo kiwi install <app>` reaches root's program. For an app with two
+  parts from a catalog it installed the root part and also a "user" part
+  into `/root/.local`, and `sudo kiwi pin` wrote a list in `/root/.config`
+  that nothing reads. Now it always means the system scope, and `--user`
+  is refused there. A kiwi installed for root is unchanged.
+- **The user part waits when kiwi cannot tell where the root part should
+  be.** With root's list pinned to a tag its source does not have, the root
+  part stayed and the user part moved to the new release. It now waits, and
+  the message names the pin. Two parts that are each on their own pin still
+  do not wait for each other.
+- **Root's own kiwi updates both parts in one unattended run.** It judged
+  the user part by root's record from before the root part was updated, so
+  the user part followed only on the next run.
+- **Registering an app for root no longer hides its user part.** When root
+  lists a source that a catalog of yours also lists, the app keeps both
+  parts. Before, `kiwi add --system <url>` ahead of the first install left
+  `kiwi install` with the root part only, and `kiwi install --user` with
+  "no apps matched". A `scope=` written in root's list still decides.
+- **Kiwi Apps: "Register and Install" installs only after registering
+  worked.** Both were queued at once, so a cancelled password prompt still
+  ran the install for the part that needs no root.
+- **An installed app stays listed and removable when no list names it any
+  more.** After `kiwi catalog remove` of the only catalog, or when a
+  catalog dropped an app, the app was gone from `kiwi list` and
+  `kiwi uninstall` answered "unknown app", with its files still there. It
+  is now listed as "no longer in any list" and uninstalls from its own
+  clone, also offline. It is not checked, updated or installed again until
+  its source is listed again (`kiwi add <url>`, or its catalog).
 - A README's note box (GitHub's `> [!NOTE]`) is one quote without its marker.
 
 ## 3.1.1 — 2026-12-09

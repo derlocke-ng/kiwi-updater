@@ -177,8 +177,15 @@ rgit() {
         git -c credential.helper= -c core.hooksPath=/dev/null -c transfer.fsckObjects=true "$@"
 }
 
+# version tags by their numbers, oldest first (the same lines as bin/kiwi's
+# by_version): v2.0 and 3.0 are both tags a project may use, and a sort on the
+# names puts every v-tag after every bare one
+by_version() {
+    awk '{ k = $0; sub(/^v/, "", k); split(k, a, "."); printf "%d.%d.%d.%d %s\n", a[1], a[2], a[3], a[4], $0 }' |
+        LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | cut -d' ' -f2
+}
 latest_release() { # clone -> its newest version tag (same rule as kiwi), or nothing
-    git -C "$1" tag -l | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | sort -V | tail -1 || true
+    git -C "$1" tag -l | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | by_version | tail -1 || true
 }
 
 ROOT_CLONE="$SYS_DATA/repos/kiwi-updater"

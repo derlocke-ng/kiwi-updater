@@ -68,7 +68,7 @@ the catalog drops it. `kiwi list` then shows it with
 | `kiwi update [<app>…]` | Update the named apps, or everything installed. |
 | `kiwi uninstall <app>… [--purge]` | Remove; `--purge` also removes the app's settings and data. |
 | `kiwi check` | Exit code `10` when updates are available, `0` when not. For scripts. |
-| `kiwi diff <app>` | Commits, files and installer changes an update would bring. |
+| `kiwi diff <app>` | Commits, files and installer changes an update would bring. Each part is compared with its own target; exits 1 when a comparison could not be made. |
 | `kiwi pin <app> <tag>` / `kiwi unpin <app>` | Stay on a version / follow releases again. |
 | `kiwi add <git-url>` | Track one repository directly, without a catalog. |
 | `kiwi add --system <https-url>` | Let root install and update this repository (asks for your password). |

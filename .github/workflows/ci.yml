@@ -58,7 +58,9 @@ jobs:
             setup: pacman -Syu --noconfirm --needed git gawk util-linux shadow procps-ng python openssl openssh
           - name: opensuse-tumbleweed
             image: docker.io/opensuse/tumbleweed:latest
-            setup: zypper -n -q in git-core gawk util-linux findutils shadow procps python3 openssl openssh-clients
+            # not -q: its output is shown only when all three tries fail, and
+            # with -q that was "Installation has completed with error." alone
+            setup: zypper -n in git-core gawk util-linux findutils shadow procps python3 openssl openssh-clients
           - name: alpine
             image: docker.io/library/alpine:latest
             setup: apk add -q bash git gawk shadow procps-ng python3 openssl openssh-keygen util-linux coreutils findutils grep sed diffutils

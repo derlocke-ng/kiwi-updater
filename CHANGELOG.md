@@ -64,6 +64,36 @@ The second part: your part and root's part of an app.
   is now listed as "no longer in any list" and uninstalls from its own
   clone, also offline. It is not checked, updated or installed again until
   its source is listed again (`kiwi add <url>`, or its catalog).
+
+The third part: which release kiwi picks, and what it shows before.
+
+- **A preview shows the release that will be used.** For an app that is not
+  installed, kiwi keeps its cached copy on the release an install would
+  take. When the default branch was ahead of the latest release,
+  `kiwi info --installer` printed the branch's script and a dry run listed
+  the branch's dependencies, for an install that then ran the release.
+- **A dry run and `kiwi diff` read the new release itself.** When a release
+  names another installer file, both now show that file; `diff` said
+  "install.sh is unchanged" and the update ran the other script. A dry run
+  shows the installed version and the new one, and `uninstall --dry-run`
+  shows the installed release's script.
+- **Each part of an app is shown with its own target.** With your part
+  pinned and root's part following releases, `kiwi check` named your pin as
+  where root's part was going, and a dry run showed your pin for both.
+- **`kiwi diff <app> --system` works.** It compares in a temporary copy of
+  the source, with the commit root recorded. It used to point to
+  `sudo kiwi diff --system`, which root's program does not have. When a
+  comparison cannot be made, `kiwi diff` says so and exits 1.
+- **A pinned branch that is not the default branch installs.** kiwi's
+  clones follow the default branch only, so `kiwi pin <app> <branch>`
+  succeeded and every install after it failed with "cannot check out". The
+  branch is now fetched by name. The same holds for `branch=` in a list.
+- **Releases are compared by their numbers.** With tags `v2.0` and `3.0`
+  kiwi stayed on v2.0 and called it current, because it sorted the names.
+  `2.9` is older than `2.10`, with or without the `v`. For the same number
+  under two names, `v1.0` wins over `1.0` and `1.0.0` over `1.0`; if they
+  are on different commits, kiwi says which one it takes. `install.sh`,
+  `get-kiwi.sh` and `kiwi-release` use the same order.
 - A README's note box (GitHub's `> [!NOTE]`) is one quote without its marker.
 
 ## 3.1.1 — 2026-12-09

@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.2.1 — unreleased
+## 3.2.1 — 2026-12-18
 
 Three faults from an outside review of 3.2.0. All three could leave kiwi's
 record of what is installed ahead of what was installed.

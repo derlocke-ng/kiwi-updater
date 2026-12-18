@@ -661,7 +661,31 @@ sync_meta() { # url opts -> repo dir on stdout
         git -C "$dir" remote set-url origin -- "$url" 2>/dev/null &&
             git_net -C "$dir" fetch --quiet --tags origin 2>/dev/null || true
     fi
+    # What this clone describes is the release an install would use (N08). A
+    # new clone is on the default branch, which may be ahead of the latest
+    # release: `info --installer` printed the branch's script and a dry run
+    # listed the branch's dependencies for an install that then ran v1.
+    [[ -f "$dir/.kiwi-installed" ]] || meta_to_target "$dir" "$url" "$opts"
     echo "$dir"
+}
+meta_to_target() { # dir url opts   (a clone nothing is installed from)
+    local t sha ref
+    t="$(remote_target "$2" "${3:-}" || true)"
+    [[ -n $t ]] || return 0
+    IFS=$'\t' read -r sha ref <<<"$t"
+    [[ "$(local_head "$1")" == "$sha" ]] && return 0
+    if (( DRY_RUN )) && [[ -L $1 ]]; then
+        # a preview does not move a clone that exists: it reads a copy of its own
+        rm -f "$1"
+        git_net clone --quiet --depth 1 -- "$2" "$1" 2>/dev/null || return 0
+    fi
+    # by name first: one ref, one commit. Every tag with its history only if
+    # that was not enough.
+    checkout_target "$1" "$sha" "$ref" || {
+        git_net -C "$1" fetch --quiet --tags origin 2>/dev/null
+        checkout_target "$1" "$sha" "$ref"; } ||
+        warn "could not bring the cached details of $(dir_name "$2") to $ref"
+    return 0
 }
 
 # which scopes this app actually wants, honouring a catalog/list filter
@@ -803,19 +827,55 @@ installed_dir() { # url
 # Both list files are world-readable, so either side can read the other's
 # opts. The extra ls-remote happens only when the opts actually differ.
 scope_target_sha() { # scope url row_opts row_sha
-    local f so t sha
+    local t; t="$(scope_target "$1" "$2" "${3:-}" "$4" "")"
+    echo "${t%%$US*}"
+}
+# The same, with the NAME of that target and the options it came from (N08):
+# "sha<US>ref<US>opts", sha empty when it cannot be found. `kiwi check` found
+# root's half behind and printed your pin as where it was going, and a dry
+# run showed your pin for both halves. (US, not a tab: read collapses tabs,
+# and the first two fields may be empty.)
+US=$'\x1f'
+scope_opts() { # scope url row_opts -> the options that decide this scope's target
+    local f so
     f="$(list_file "$1")"
     if list_has "$f" "$2"; then so="$(entry_opts "$f" "$2")"; else so="${3:-}"; fi
     # root ignores a catalog's ref=/branch= (M1); so must this view of root's half
     [[ $1 == system ]] && ! list_has "$f" "$2" && so="$(strip_ref_opts "${so:-}")"
-    if [[ "$(entry_opt "${so:-}" ref "")" == "$(entry_opt "${3:-}" ref "")" &&
-          "$(entry_opt "${so:-}" branch "")" == "$(entry_opt "${3:-}" branch "")" ]]; then
-        echo "$4"; return 0
+    printf '%s' "${so:-}"
+}
+scope_target() { # scope url row_opts row_sha row_ref
+    local so t; so="$(scope_opts "$1" "$2" "${3:-}")"
+    if [[ "$(entry_opt "$so" ref "")" == "$(entry_opt "${3:-}" ref "")" &&
+          "$(entry_opt "$so" branch "")" == "$(entry_opt "${3:-}" branch "")" ]]; then
+        printf '%s%s%s%s%s\n' "$4" "$US" "${5:-}" "$US" "$so"; return 0      # the row's own target
     fi
-    t="$(remote_target "$2" "${so:-}" || true)"
-    [[ -n $t ]] || { echo ""; return 0; }
-    IFS=$'\t' read -r sha _ <<<"$t"
-    echo "$sha"
+    t="$(remote_target "$2" "$so" || true)"
+    printf '%s%s%s%s%s\n' "${t%%$'\t'*}" "$US" "${t#*$'\t'}" "$US" "$so"
+}
+
+# A clone THIS user can read that holds <sha>: the one given, or a temporary
+# one of the same source. What a release would run is read out of its commit
+# (manifest_at), never out of a checkout that happens to be somewhere else:
+# the clone of an installed app is on the installed release, and root's clones
+# are not git's to read for anyone else.
+commit_home() { # dir url sha ref
+    if git -C "$1" cat-file -e "$3^{commit}" 2>/dev/null; then echo "$1"; return 0; fi
+    [[ -n $LSR_DIR && -d $LSR_DIR ]] || return 1
+    local t; t="$LSR_DIR/clone-$(dir_name "$2")-${3:0:16}"
+    if [[ ! -d $t/.git ]]; then
+        if [[ -n ${4:-} && $4 != HEAD ]]; then
+            git_net clone --quiet --depth 1 --branch "$4" -- "$2" "$t" 2>/dev/null
+        else
+            git_net clone --quiet --depth 1 -- "$2" "$t" 2>/dev/null
+        fi || { rm -rf "$t"; return 1; }
+    fi
+    git -C "$t" cat-file -e "$3^{commit}" 2>/dev/null || return 1     # the ref moved meanwhile
+    echo "$t"
+}
+manifest_at() { # repo sha key default -> that key of the manifest in that commit
+    ( MF=(); manifest_parse < <(git -C "$1" show "$2:$MANIFEST" 2>/dev/null || true)
+      echo "${MF[$3]:-$4}" )
 }
 
 # One installed scope against ITS OWN target: current, behind, or unknown.
@@ -846,18 +906,11 @@ outdated_scopes() { # url row_opts row_sha -> scope names
 # app was first listed. A clone something was installed from is never touched
 # here: moving its working tree behind the installer's back is `update`'s job.
 refresh_meta() { # url opts
-    local dir t sha
+    local dir
     dir="$(meta_dir)/$(dir_name "$1")"
     (( DRY_RUN )) && return 0
     [[ -d "$dir/.git" && ! -f "$dir/.kiwi-installed" ]] || return 0
-    t="$(remote_target "$1" "${2:-}" || true)"
-    [[ -n $t ]] || return 0
-    IFS=$'\t' read -r sha _ <<<"$t"
-    [[ "$(local_head "$dir")" == "$sha" ]] && return 0
-    git_net -C "$dir" fetch --quiet --tags origin 2>/dev/null &&
-        checkout_target "$dir" "$sha" ||
-        warn "could not refresh the cached details for $1"
-    return 0
+    meta_to_target "$dir" "$1" "${2:-}"
 }
 
 # `kiwi sync` means "bring what you know up to date", which includes the cached
@@ -1243,6 +1296,17 @@ ls_remote() { # url -> its `git ls-remote` output
     local o; o="$(<"$k")"; printf '%s\n' "$o"
 }
 
+# run a command once per kiwi run, however many subshells ask (the key is a
+# file beside the ls-remote cache); without that cache, every time
+once() { # key command...
+    local k="$1"; shift
+    if [[ -n $LSR_DIR && -d $LSR_DIR ]]; then
+        [[ -e $LSR_DIR/once-$k ]] && return 0
+        : > "$LSR_DIR/once-$k"
+    fi
+    "$@"
+}
+
 # warm that cache for many URLs at once, a few at a time
 prefetch_remotes() { # url...
     local u running=0 max
@@ -1253,6 +1317,24 @@ prefetch_remotes() { # url...
         if (( running >= max )); then wait -n 2>/dev/null || true; running=$((running-1)); fi
     done
     wait
+}
+
+# Version tags, oldest first, by their NUMBERS (N10). A project may write its
+# tags v1.2.3 or 1.2.3, and both are documented. `sort -V` on the names put
+# every v-tag after every bare one: with v2.0 and 3.0, kiwi stayed on v2.0 and
+# called it current. The numbers are compared field by field; two tags of the
+# same number (1.0 and v1.0, 1.0 and 1.0.0) keep one fixed order, the last in
+# byte order winning: v1.0 over 1.0, 1.0.0 over 1.0.
+# install.sh, get-kiwi.sh and kiwi-release carry the same lines: they run
+# before, or without, this file.
+by_version() { # version tags on stdin
+    awk '{ k = $0; sub(/^v/, "", k); split(k, a, "."); printf "%d.%d.%d.%d %s\n", a[1], a[2], a[3], a[4], $0 }' |
+        LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | cut -d' ' -f2
+}
+version_number() { # tag -> its number without the v and without trailing .0s
+    local n="${1#v}"
+    while [[ $n == *.0 ]]; do n="${n%.0}"; done
+    printf '%s' "$n"
 }
 
 remote_target() { # url opts -> "sha<TAB>refname"; empty output on failure
@@ -1275,11 +1357,22 @@ remote_target() { # url opts -> "sha<TAB>refname"; empty output on failure
         # a release candidate existed, the final release was never installed
         # again. A tag called wip-test beat every version tag there was.
         # Pre-releases stay reachable through an explicit ref= pin.
-        tag="$(awk '$2 ~ /^refs\/tags\// && $2 !~ /\^\{\}$/{sub("refs/tags/","",$2); print $2}' <<<"$out" \
-               | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | sort -V | tail -1 || true)"
+        local tags t2 s2 num
+        tags="$(awk '$2 ~ /^refs\/tags\// && $2 !~ /\^\{\}$/{sub("refs/tags/","",$2); print $2}' <<<"$out" \
+               | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | by_version || true)"
+        tag="${tags##*$'\n'}"
         if [[ -n $tag ]]; then
             sha="$(awk -v t="$tag" '$2=="refs/tags/"t"^{}"{print $1;exit}' <<<"$out")"
             [[ -n $sha ]] || sha="$(awk -v t="$tag" '$2=="refs/tags/"t{print $1;exit}' <<<"$out")"
+            # the same number under two names, on two commits: say which one is taken
+            num="$(version_number "$tag")"
+            while IFS= read -r t2; do
+                [[ -n $t2 && $t2 != "$tag" && "$(version_number "$t2")" == "$num" ]] || continue
+                s2="$(awk -v t="$t2" '$2=="refs/tags/"t"^{}"{print $1;exit}' <<<"$out")"
+                [[ -n $s2 ]] || s2="$(awk -v t="$t2" '$2=="refs/tags/"t{print $1;exit}' <<<"$out")"
+                [[ $s2 == "$sha" ]] || once "ambig-$(dir_name "$url")" \
+                    warn "$(dir_name "$url"): the tags $t2 and $tag are the same version on different commits — kiwi takes $tag"
+            done <<<"$tags"
             printf '%s\t%s\n' "$sha" "$tag"
         else
             awk '$2=="HEAD"{print $1"\tHEAD";exit}' <<<"$out"
@@ -1743,12 +1836,27 @@ run_installer() { # scope repo_dir action [purge]
 # Metadata clones are shallow (see sync_meta), and the commit we want may be
 # outside that history — an older tag, or a ref= pin. Deepen only when it turns
 # out to be needed, so installing the release you just listed stays cheap.
-checkout_target() { # dir sha
-    local dir="$1" sha="$2"
-    git -C "$dir" -c advice.detachedHead=false checkout --quiet --force "$sha" 2>/dev/null && return 0
+# A branch that is not the default one needs fetching by name (N09). The
+# clones are made with --depth 1, which follows the default branch only, and
+# neither `fetch --tags` nor `--unshallow` brings another branch: `kiwi pin
+# app testing` succeeded and every install after it failed on "cannot check
+# out". With the ref's name, that ref is fetched; without (going back to a
+# recorded commit), the history is.
+checkout_target() { # dir sha [ref]
+    local dir="$1" sha="$2" ref="${3:-}" depth=()
+    co() { git -C "$dir" -c advice.detachedHead=false checkout --quiet --force "$sha" 2>/dev/null; }
+    co && return 0
+    [[ -f "$dir/.git/shallow" ]] && depth=(--depth 1)
+    if [[ -n $ref && $ref != HEAD ]]; then
+        git_net -C "$dir" fetch --quiet ${depth[@]+"${depth[@]}"} origin \
+                "+refs/tags/$ref:refs/tags/$ref" 2>/dev/null ||
+            git_net -C "$dir" fetch --quiet ${depth[@]+"${depth[@]}"} origin \
+                "+refs/heads/$ref:refs/remotes/origin/$ref" 2>/dev/null || true
+        co && return 0
+    fi
     [[ -f "$dir/.git/shallow" ]] || return 1
     git_net -C "$dir" fetch --quiet --unshallow --tags origin 2>/dev/null || return 1
-    git -C "$dir" -c advice.detachedHead=false checkout --quiet --force "$sha" 2>/dev/null
+    co
 }
 
 sync_repo() { # scope url opts -> clones + checks out the target ref, echoes repo dir
@@ -1788,7 +1896,10 @@ sync_repo() { # scope url opts -> clones + checks out the target ref, echoes rep
     if [[ $scope == user || $SIDE -eq 0 ]]; then
         release_trusted "$scope" "$dir" "$url" "$tref" "$sha" "$opts" || return 2
     fi
-    checkout_target "$dir" "$sha" || { warn "cannot check out $sha in $dir"; return 1; }
+    checkout_target "$dir" "$sha" "$tref" || {
+        warn "cannot check out $tref (${sha:0:12}) in $dir"
+        warn "  if $tref is a branch, it may have moved while kiwi was fetching: run this again"
+        return 1; }
     echo "$dir"
 }
 
@@ -1983,7 +2094,7 @@ release_tags_at() { # dir commit
         [[ -n $t ]] || continue
         [[ "$(git -C "$1" cat-file -t "refs/tags/$t" 2>/dev/null)" != tag ]] || tag_names_itself "$1" "$t" || continue
         echo "$t"
-    done < <(git -C "$1" tag --points-at "$2" 2>/dev/null | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | sort -V || true)
+    done < <(git -C "$1" tag --points-at "$2" 2>/dev/null | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | by_version || true)
 }
 
 key_fp() { # "type base64" -> its SHA256 fingerprint, for people
@@ -2642,8 +2753,17 @@ cmd_list() {
             if (( check )) && ! is_orphan "$opts"; then
                 target="$(remote_target "$url" "$opts" || true)"
                 IFS=$'\t' read -r tsha tref <<<"$target"
+                local behind st
                 if [[ -z ${tsha:-} ]]; then status="unreachable"
-                elif [[ -n "$(outdated_scopes "$url" "$opts" "$tsha")" ]]; then status="update-available"; fi
+                else
+                    behind="$(outdated_scopes "$url" "$opts" "$tsha")"
+                    if [[ -n $behind ]]; then
+                        status="update-available"
+                        # the release named is the one a half that is behind goes to
+                        st="$(scope_target "${behind%% *}" "$url" "$opts" "$tsha" "$tref")"
+                        st="${st#*$US}"; tref="${st%%$US*}"
+                    fi
+                fi
             fi
         fi
 

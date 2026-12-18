@@ -2068,11 +2068,116 @@ t_N07() { # what is installed can be listed and removed when no list names it an
 }
 
 
+t_N08() { # a preview shows the script and the release that will really be used, per scope (fixplan N08)
+    local r=() o rc u
+    # A: the latest release is v1, the default branch is ahead of it with another script
+    mkapp a n8a user 'echo V1-SCRIPT'
+    ( cd /tmp/kt-work-a-n8a && sed -i 's/V1-SCRIPT/BRANCH-SCRIPT/' install.sh &&
+      echo 'DEPENDS=kiwi-no-such-command' >> kiwi.manifest && git commit -qam ahead && git push -q origin HEAD )
+    ku add $GITROOT/a/n8a.git >/dev/null
+    o="$(ku info --installer n8a 2>&1)"
+    grep -q V1-SCRIPT <<<"$o" && ! grep -q BRANCH-SCRIPT <<<"$o" && r+=("info=release") || r+=("info=branch")
+    o="$(ku install n8a --dry-run 2>&1)"
+    grep -q kiwi-no-such-command <<<"$o" && r+=("deps=branch") || r+=("deps=release")
+    # B: v2 names another installer and keeps the old file
+    mkapp a n8b user 'echo ONE'
+    ku add $GITROOT/a/n8b.git >/dev/null; ku install n8b >/dev/null 2>&1
+    ( cd /tmp/kt-work-a-n8b && printf '#!/usr/bin/env bash\necho TWO\n' > installer2.sh &&
+      echo 'INSTALLER=installer2.sh' >> kiwi.manifest && git add -A )
+    release a n8b v2.0.0
+    o="$(ku diff n8b 2>&1)"
+    grep -q installer2.sh <<<"$o" && ! grep -q 'install.sh is unchanged' <<<"$o" && r+=("diff=new-installer") || r+=("diff=old-installer")
+    o="$(ku update n8b --dry-run 2>&1)"
+    grep -q 'installer .*installer2.sh' <<<"$o" && r+=("plan=new-installer") || r+=("plan=old-installer")
+    grep -q 'version  *2.0.0' <<<"$o" && grep -q 'version 1.0.0' <<<"$o" && r+=("versions=both") || r+=("versions=one")
+    # C: your half pinned at v1, root's half follows releases; both installed at v1
+    mkapp a n8c "user system"
+    mkdir -p /etc/kiwi-updater; u="$(rootfix a n8c)"; echo "$u" > /etc/kiwi-updater/apps.list
+    ku add "$u" >/dev/null
+    ku install n8c --user >/dev/null 2>&1; kr install --system n8c >/dev/null 2>&1
+    ku pin n8c v1.0.0 >/dev/null 2>&1
+    release a n8c v2.0.0; rootfix a n8c >/dev/null
+    o="$(ku check 2>&1)"
+    grep -q 'n8c (system) -> v2.0.0' <<<"$o" && r+=("check=v2") || r+=("check=other")
+    r+=("list=$(ku list --check --porcelain 2>/dev/null | awk -F'\t' '$1=="n8c"{print $8}')")
+    o="$(ku update n8c --dry-run 2>&1)"
+    [[ "$(grep -c 'ref  *v2.0.0 ->' <<<"$o")" == 1 && "$(grep -c 'ref  *v1.0.0 ->' <<<"$o")" == 1 ]] && r+=("plan=each-its-own") || r+=("plan=one-for-both")
+    # root's half, compared by you: in a copy of the source, not with a command root does not have
+    o="$(ku diff n8c --system 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'release v2.0.0' <<<"$o" && ! grep -q 'sudo kiwi diff' <<<"$o" && r+=("system-diff=shown") || r+=("system-diff=rc$rc")
+    f() { [[ " ${r[*]} " == *" info=release deps=release diff=new-installer plan=new-installer versions=both check=v2 list=v2.0.0 plan=each-its-own system-diff=shown "* ]]; }
+    check N08 "${r[*]}" f
+}
+
+t_N09() { # a pinned branch that is not the default one can be installed (fixplan N09)
+    # file://, so git makes a real shallow clone (it ignores --depth for a plain path)
+    local r=() rc url=file://$GITROOT/a/n9.git w=/tmp/kt-work-a-n9 tip
+    mkapp a n9 user; mkapp a n9b user
+    for a in n9 n9b; do
+        ( cd /tmp/kt-work-a-$a && git checkout -q -b testing && echo x > only-on-testing &&
+          git add -A && git commit -qm "on testing" && git push -q origin testing && git checkout -q main )
+    done
+    um() { head -1 "$(urepo "$1")/.kiwi-installed" 2>/dev/null; }
+    ulist "$url"
+    ku install n9 >/dev/null 2>&1
+    [[ -f $(urepo n9)/.git/shallow ]] && r+=("clone=shallow") || r+=("clone=full")
+    ku pin n9 testing >/dev/null 2>&1; rc=$?
+    ku update n9 >/dev/null 2>&1; rc=$?
+    tip="$(git -C $w rev-parse testing)"
+    [[ $rc -eq 0 && $(um n9) == "$tip" ]] && r+=("pin=installed") || r+=("pin=rc$rc")
+    # the branch moves on
+    ( cd $w && git checkout -q testing && echo y >> only-on-testing && git commit -qam more && git push -q origin testing && git checkout -q main )
+    ku update n9 >/dev/null 2>&1
+    [[ $(um n9) == "$(git -C $w rev-parse testing)" ]] && r+=("moved=followed") || r+=("moved=stuck")
+    ku unpin n9 >/dev/null 2>&1; ku update n9 >/dev/null 2>&1
+    [[ $(um n9) == "$(git -C $w rev-parse 'v1.0.0^{commit}')" ]] && r+=("unpin=release") || r+=("unpin=other")
+    # branch= on the entry, from the first install
+    ulist "$url" "file://$GITROOT/a/n9b.git branch=testing"
+    ku install n9b >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && $(um n9b) == "$(git -C /tmp/kt-work-a-n9b rev-parse testing)" ]] && r+=("branch=installed") || r+=("branch=rc$rc")
+    f() { [[ " ${r[*]} " == *" clone=shallow pin=installed moved=followed unpin=release branch=installed "* ]]; }
+    check N09 "${r[*]}" f
+}
+
+t_N10() { # releases are compared by their numbers, whichever way the tags are written (fixplan N10)
+    local r=() o w=/tmp/kt-work-a-n10
+    mkapp a n10 user 'true' v2.0
+    ku add $GITROOT/a/n10.git >/dev/null; ku install n10 >/dev/null 2>&1
+    um() { head -1 "$(urepo n10)/.kiwi-installed" 2>/dev/null; }
+    at() { git -C $w rev-parse "$1^{commit}"; }
+    release a n10 3.0                       # the project drops the v
+    o="$(ku check 2>&1)"; grep -q -- '-> 3.0' <<<"$o" && r+=("check=3.0") || r+=("check=none")
+    r+=("list=$(ku list --check --porcelain 2>/dev/null | awk -F'\t' '$1=="n10"{print $8}')")
+    ku update n10 >/dev/null 2>&1
+    [[ $(um) == "$(at 3.0)" ]] && r+=("v2.0->3.0") || r+=("stuck-on-v2.0")
+    # install.sh and kiwi-release pick the same tag
+    o="$(bash -c 'source <(sed -n "/^by_version() {/,/^}/p; /^latest_release() {/,/^}/p" "$1"); latest_release "$2"' _ $W/install.sh $w)"
+    r+=("install.sh=$o")
+    o="$(cd $w && bash -c 'RELEASE_RE="^v?[0-9]+(\.[0-9]+){0,3}\$"; source <(sed -n "/^by_version() {/,/^}/p; /^latest_release() {/,/^}/p" "$1"); latest_release' _ $W/bin/kiwi-release)"
+    r+=("kiwi-release=$o")
+    release a n10 v3.9; release a n10 v3.10      # 3.10 is newer than 3.9
+    ku update n10 >/dev/null 2>&1
+    [[ $(um) == "$(at v3.10)" ]] && r+=("3.9<3.10") || r+=("3.10-not-newest")
+    ( cd $w && git commit -q --allow-empty -m rc && git tag -a v4.0-rc1 -m rc && git push -q origin HEAD --tags )
+    ku update n10 >/dev/null 2>&1
+    [[ $(um) == "$(at v3.10)" ]] && r+=("prerelease=ignored") || r+=("prerelease=taken")
+    # the same number under both spellings, on two commits: one fixed choice, and said
+    release a n10 5.0
+    ( cd $w && git commit -q --allow-empty -m other && git tag -a v5.0 -m v5.0 && git push -q origin HEAD --tags )
+    o="$(ku update n10 2>&1)"
+    [[ $(um) == "$(at v5.0)" ]] && grep -q 'same version' <<<"$o" && r+=("equal=v-wins,said") || r+=("equal=other")
+    ku pin n10 3.0 >/dev/null 2>&1; ku update n10 >/dev/null 2>&1
+    [[ $(um) == "$(at 3.0)" ]] && r+=("pin=exact") || r+=("pin=other")
+    f() { [[ " ${r[*]} " == *" check=3.0 list=3.0 v2.0->3.0 install.sh=3.0 kiwi-release=3.0 3.9<3.10 prerelease=ignored equal=v-wins,said pin=exact "* ]]; }
+    check N10 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
-         N01 N02 N03 N04 N05 N06 N07; do run $t; done
+         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

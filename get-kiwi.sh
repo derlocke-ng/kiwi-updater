@@ -67,6 +67,13 @@ verify_release() { # dir tag
     echo ":: $2 is signed by kiwi-updater's release key"
 }
 
+# version tags by their numbers, oldest first (the same lines as kiwi's
+# by_version): a sort on the names puts every v-tag after every bare one
+by_version() {
+    awk '{ k = $0; sub(/^v/, "", k); split(k, a, "."); printf "%d.%d.%d.%d %s\n", a[1], a[2], a[3], a[4], $0 }' |
+        LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | cut -d' ' -f2
+}
+
 main() {
     local REPO DIR tag
     REPO="${KIWI_REPO:-https://github.com/derlocke-ng/kiwi-updater.git}"
@@ -98,8 +105,8 @@ main() {
     # Same release rule kiwi itself uses: the latest VERSION tag, HEAD if there
     # is none. Only tags shaped like v1.2.3 count — version:refname sorts
     # v2.0.0-rc1 after v2.0.0, and a stray tag like wip-test after everything.
-    tag="$(git -C "$DIR" tag --sort=version:refname \
-           | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | tail -1 || true)"
+    tag="$(git -C "$DIR" tag -l \
+           | grep -E '^v?[0-9]+(\.[0-9]+){0,3}$' | by_version | tail -1 || true)"
     if [[ -n $tag ]]; then
         echo ":: checking out release $tag"
         git -C "$DIR" -c advice.detachedHead=false checkout --quiet --force "$tag"

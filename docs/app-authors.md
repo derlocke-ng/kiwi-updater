@@ -141,6 +141,10 @@ kiwi installs your newest **version tag**:
   `v1`, `v1.2`, `1.2.3`, `v1.2.3.4`;
 - `v2.0.0-rc1`, `nightly` or `wip` never count, so a pre-release never
   overtakes a release. Users can still ask for one with `ref=v2.0.0-rc1`;
+- tags are compared by their numbers: `2.10` is newer than `2.9`, and `3.0`
+  is newer than `v2.0`. You may change between the two spellings. Do not
+  put the same number on two commits (`1.0` and `v1.0`): kiwi then takes
+  the `v` one and tells the user;
 - a repository without any version tag is followed at its default branch.
 
 **Sign your release tags.** Root updates an app's root part without a password

@@ -64,8 +64,15 @@ release_template() {
     return 1
 }
 
+# version tags by their numbers, oldest first (the same lines as bin/kiwi's
+# by_version): v2.0 and 3.0 are both tags a project may use, and a sort on the
+# names puts every v-tag after every bare one
+by_version() {
+    awk '{ k = $0; sub(/^v/, "", k); split(k, a, "."); printf "%d.%d.%d.%d %s\n", a[1], a[2], a[3], a[4], $0 }' |
+        LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | cut -d' ' -f2
+}
 latest_release() { # -> the newest release version, without the v
-    git tag -l | grep -E "$RELEASE_RE" | sed 's/^v//' | sort -V | tail -1 || true
+    git tag -l | grep -E "$RELEASE_RE" | by_version | tail -1 | sed 's/^v//' || true
 }
 
 # A signed tag counts only as the release its own header names (FIXPLAN-2.10
@@ -200,7 +207,7 @@ cmd_check() {
     [[ -s .github/allowed_signers ]] || die "no .github/allowed_signers here"
     local tag="${1:-}"
     if [[ -z $tag ]]; then
-        tag="$(git tag -l | grep -E "$RELEASE_RE" | sort -V | tail -1 || true)"
+        tag="$(git tag -l | grep -E "$RELEASE_RE" | by_version | tail -1 || true)"
         [[ -n $tag ]] || die "no release tags here"
     fi
     if verify "$tag" 2>&1; then say "$tag: signed by a key in .github/allowed_signers"

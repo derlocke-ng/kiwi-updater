@@ -43,6 +43,20 @@ kiwi version                   # this copy and the root-owned copy
 
 `kiwi doctor` exits with a non-zero code when it finds something.
 
+### An app that is no longer in any list
+
+An app you installed stays installed when its catalog is removed, or when
+the catalog drops it. `kiwi list` then shows it with
+`[no longer in any list]`, and `kiwi list --porcelain` names its source as
+`no longer listed`.
+
+- `kiwi uninstall <app>` removes it. It runs the app's own uninstaller from
+  the copy kiwi kept, so it also works offline.
+- kiwi does not check, update or install it while no list names its source.
+  `kiwi update <app>` says so and exits with 1; `kiwi update` leaves it out.
+- To get updates again, list its source: `kiwi add <url>`, or add the
+  catalog again. The URL is in the message `kiwi update <app>` prints.
+
 ## All commands
 
 | Command | What it does |
@@ -92,6 +106,11 @@ NAME                 SCOPES       COMPONENTS             VERSION   STATUS
 kiwi-killswitch      user+system* daemon cli gui gnome-… 0.2.3     installed
 * needs root for part of the install
 ```
+
+`sudo kiwi …` reaches root's program, which works on the system part only:
+`sudo kiwi install <app>` installs the root part and nothing into root's
+home, and `--user` is refused there. (A kiwi installed for root, with
+`get-kiwi.sh` run as root, is root's own kiwi and has both.)
 
 `kiwi info <app>` shows why an app needs root, before you are asked for a
 password. What root may install, and when it asks, is described in

@@ -479,7 +479,8 @@ app_entries_raw() {
         while read -r url opts; do
             [[ -z ${url:-} ]] && continue
             # an entry in the system list is itself a scope filter
-            [[ $f == "$SYS_LIST" && $opts != *scope=* ]] && opts="${opts:-} scope=system"
+            # (sysimplicit: nobody wrote that filter; see app_entries)
+            [[ $f == "$SYS_LIST" && $opts != *scope=* ]] && opts="${opts:-} scope=system sysimplicit=1"
             # mark it as coming from a list on THIS machine rather than from
             # a catalog — app_scopes lets a local scope= filter overrule the
             # manifest, and a catalog must not get that power
@@ -500,7 +501,39 @@ app_entries_raw() {
             printf '%s\t%s\t%s\n' "${c}apps.list" "$url" "${opts:-}"
         done < <(grep -Ev '^[[:space:]]*(#|$)' "${c}apps.list" 2>/dev/null || true)
     done
+    # Last: what is installed, whether or not a list still names it (N07).
+    # Remove the only catalog and its apps were gone from every listing and
+    # `kiwi uninstall` answered "unknown app", with their files, markers and
+    # clones all still there. An entry from here is marked orphan=1: it can be
+    # listed, described and removed from its own clone, and it is never
+    # fetched, installed or updated until a list names its source again.
+    local d n u
+    if [[ $SIDE -ne 0 ]]; then
+        sys_state_load
+        for n in ${SS_COMMIT[@]+"${!SS_COMMIT[@]}"}; do
+            [[ -n ${SS_URL[$n]:-} ]] && printf '%s\t%s\t%s\n' installed "${SS_URL[$n]}" "orphan=1"
+        done
+    fi
+    for d in "$(meta_dir)"/*/; do
+        [[ -f ${d}.kiwi-installed ]] || continue
+        u="$(clone_origin "${d%/}")"
+        [[ -n $u ]] && printf '%s\t%s\t%s\n' installed "$u" "orphan=1"
+    done
 }
+# a clone's origin URL, read from its config without starting git: this runs
+# once per installed app whenever the lists are read
+clone_origin() { # dir
+    local line in=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line == "["* ]]; then
+            [[ $line == '[remote "origin"]' ]] && in=1 || in=0
+        elif (( in )) && [[ $line =~ ^[[:space:]]*url[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"; return 0
+        fi
+    done < "$1/.git/config" 2>/dev/null
+    return 0
+}
+is_orphan() { [[ " ${1:-} " == *" orphan=1 "* ]]; }   # opts
 
 strip_ref_opts() { # opts -> the same without ref= and branch=
     local w out=()
@@ -513,16 +546,41 @@ strip_ref_opts() { # opts -> the same without ref= and branch=
 
 # every app we know about, deduped by repo name, regardless of scope:
 # "url<TAB>opts". A list on this machine wins over a catalog.
+#
+# One exception to "the first entry wins" (N06). Root's list names a repo so
+# that root may install it; its entry is a scope filter nobody wrote. When
+# the same repo is ALSO listed for you (your list, a catalog of yours), the
+# app has both parts: yours as that entry says, and root's because root lists
+# it (sysreg=1). The filter used to win the dedup, so registering a two-part
+# app for root before installing it left `kiwi install` with the root part
+# only, and `install --user` with nothing. A different URL under the same
+# name is still a conflict (check_lists), and a scope= somebody wrote in
+# root's list still means what it says.
 app_entries() {
-    local url opts d seen=" " _src
+    local url opts d _src
+    local -a order=(); local -A eurl=() eopts=() implicit=()
     while IFS=$'\t' read -r _src url opts; do
         [[ -z $url ]] && continue
-        entry_ok "$url" "$opts" || continue     # reported once by check_lists
+        is_orphan "$opts" || entry_ok "$url" "$opts" || continue     # reported once by check_lists
         d="$(dir_name "$url")"
-        [[ $seen == *" $d "* ]] && continue
-        seen+="$d "
-        printf '%s\t%s\n' "$url" "${opts:-}"
+        if [[ -z ${eurl[$d]+x} ]]; then
+            order+=("$d"); eurl[$d]="$url"; eopts[$d]="${opts:-}"
+            [[ $SIDE -ne 0 && " ${opts:-} " == *" sysimplicit=1 "* ]] && implicit[$d]=1
+            continue
+        fi
+        [[ $SIDE -ne 0 ]] || continue
+        is_orphan "$opts" && continue
+        [[ "$(norm_url "$url")" == "$(norm_url "${eurl[$d]}")" ]] || continue
+        if [[ -n ${implicit[$d]:-} ]]; then
+            eurl[$d]="$url"; eopts[$d]="${opts:+$opts }sysreg=1"; unset 'implicit[$d]'
+        elif [[ " ${opts:-} " == *" sysimplicit=1 "* && " ${eopts[$d]} " != *" sysreg=1 "* ]] &&
+             ! is_orphan "${eopts[$d]}"; then
+            eopts[$d]="${eopts[$d]:+${eopts[$d]} }sysreg=1"
+        fi
     done < <(app_entries_raw)
+    for d in ${order[@]+"${order[@]}"}; do
+        printf '%s\t%s\n' "${eurl[$d]}" "${eopts[$d]}"
+    done
 }
 
 # The dedup above silently drops the loser, which is fine when two lists name
@@ -653,6 +711,10 @@ app_scopes() { # dir opts
 effective_scopes() { # dir opts url
     local scs sc
     scs="$(app_scopes "$1" "${2:-}")"
+    # no list names it any more: the parts that are installed, and no others
+    is_orphan "${2:-}" && scs=""
+    # root lists this repo too (see app_entries): its root part exists
+    [[ " ${2:-} " == *" sysreg=1 "* && " $scs " != *" system "* ]] && scs="${scs:+$scs }system"
     for sc in $(real_scopes); do
         is_installed "$sc" "$3" || continue
         [[ " $scs " == *" $sc "* ]] && continue
@@ -675,6 +737,7 @@ sync_all_meta() {
     while IFS=$'\t' read -r url opts; do
         [[ -z $url ]] && continue
         [[ -d "$(meta_dir)/$(dir_name "$url")/.git" ]] && continue
+        is_orphan "${opts:-}" && continue
         todo+=("$url"$'\t'"${opts:-}")
     done < <(app_entries)
     [[ ${#todo[@]} -eq 0 ]] && return 0
@@ -753,6 +816,17 @@ scope_target_sha() { # scope url row_opts row_sha
     [[ -n $t ]] || { echo ""; return 0; }
     IFS=$'\t' read -r sha _ <<<"$t"
     echo "$sha"
+}
+
+# One installed scope against ITS OWN target: current, behind, or unknown.
+# outdated_scopes below says nothing about a scope whose target cannot be
+# found, which is right for a listing and wrong for "may the user part move?":
+# with root's list pinned to a tag that does not exist, the user part went to
+# the new release while the root part stayed (N05).
+scope_state() { # scope url row_opts row_sha
+    local sha; sha="$(scope_target_sha "$1" "$2" "${3:-}" "$4")"
+    [[ -n $sha ]] || { echo unknown; return 0; }
+    if [[ "$(marker_sha "$(scope_dir "$1" "$2")")" == "$sha" ]]; then echo current; else echo behind; fi
 }
 
 # which installed scopes of this app are not sitting on their own target
@@ -2177,13 +2251,34 @@ collect_targets() { # all|names...
     # every entry of every catalog first: as root, on every timer run, that is
     # git network and pack parsing against any host a catalog names; as the
     # user, a slow first `kiwi update` that cloned apps nobody installed.
-    local only_installed=0 skipped=0
+    local only_installed=0 skipped=0 unlisted=0
     [[ $CMD == update || $CMD == self-update ]] && only_installed=1
     for line in "${list[@]}"; do
         IFS=$'\t' read -r url opts <<<"$line"
         if (( only_installed )) && ! is_installed_any "$url"; then
             (( ALL_MODE )) || log "${c_dim}skipping $(dir_name "$url") (not installed)${c_off}"
             skipped=$((skipped+1))
+            continue
+        fi
+        # Installed, and no list names its source any more (N07): it can be
+        # removed, from its own clone and offline. Nothing is fetched for it.
+        if is_orphan "$opts"; then
+            if [[ $CMD != uninstall ]]; then
+                if (( ALL_MODE )); then
+                    log "${c_dim}$(dir_name "$url"): its source is no longer in any list — not updated${c_off}"
+                else
+                    warn "$(dir_name "$url") is installed, but no list names its source any more:"
+                    warn "    $url"
+                    warn "  kiwi does not ${CMD/self-update/update} it from there. List the source again (kiwi add <url>,"
+                    warn "  or the catalog it came from), or remove it: kiwi uninstall $(dir_name "$url")"
+                    unlisted=$((unlisted+1)); NOT_DONE=1
+                fi
+                continue
+            fi
+            for sc in $(effective_scopes "$(installed_dir "$url")" "$opts" "$url"); do
+                [[ -n $SCOPE_FILTER && $sc != "$SCOPE_FILTER" ]] && continue
+                T_SCOPE+=("$sc"); T_URL+=("$url"); T_OPTS+=("$opts")
+            done
             continue
         fi
         dir="$(sync_meta "$url" "$opts")" || { warn "cannot reach $url"; continue; }
@@ -2200,6 +2295,9 @@ collect_targets() { # all|names...
         # `update --all --system` on machines that legitimately have no system
         # apps, and dying there marked the unit failed every six hours.
         [[ $1 == --all ]] && { log "nothing to do"; exit 0; }
+        # named, installed, and deliberately left alone: that is a failure to
+        # do what was asked
+        (( unlisted )) && exit 1
         # named, but none installed: as before, "skipping …", not a failure
         (( skipped )) && exit 0
         die "no apps matched (see 'kiwi list')"
@@ -2229,7 +2327,9 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
         url="${T_URL[$i]}"; opts="${T_OPTS[$i]}"
         if (( hold )) && [[ ${T_SCOPE[$i]} == user ]] && is_installed system "$url"; then
             t="$(remote_target "$url" "$opts" || true)"; sha="${t%%$'\t'*}"
-            if [[ -n $sha && " $(outdated_scopes "$url" "$opts" "$sha") " == *" system "* ]]; then
+            local sst=current
+            [[ -n $sha ]] && sst="$(scope_state system "$url" "$opts" "$sha")"
+            if [[ $sst != current ]]; then
                 local nm; nm="$(app_name user "$url")"
                 # Timer mode: root's own timer moves the root half on its
                 # schedule, and the user half follows on this timer's next run.
@@ -2238,9 +2338,15 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
                     log "${c_dim}$nm: waits for root's timer to update its root half, then follows${c_off}"
                     continue
                 fi
-                warn "$nm: its root half is not on the new release, so its user half waits too"
-                warn "  (both halves stay on the same version; the root half was refused, failed,"
-                warn "   or needs your password — run: kiwi update $nm)"
+                if [[ $sst == unknown ]]; then
+                    warn "$nm: kiwi cannot tell which release its root half should be on, so its user half waits"
+                    warn "  (root's own list may pin it to a tag or branch its source does not have:"
+                    warn "   kiwi unpin --system $nm, or pin one that exists)"
+                else
+                    warn "$nm: its root half is not on the new release, so its user half waits too"
+                    warn "  (both halves stay on the same version; the root half was refused, failed,"
+                    warn "   or needs your password — run: kiwi update $nm)"
+                fi
                 rc=1
                 continue
             fi
@@ -2254,7 +2360,7 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
 }
 
 dispatch() { # verb extra_flag
-    local verb="$1" i had_user=0 sys_names=() rc_pre=0
+    local verb="$1" i had_user=0 sys_names=() rc_pre=${NOT_DONE:-0}
     for i in "${!T_URL[@]}"; do
         [[ ${T_SCOPE[$i]} == user ]] && had_user=1
         [[ ${T_SCOPE[$i]} == system && $SIDE -ne 0 ]] || continue
@@ -2362,7 +2468,7 @@ dispatch() { # verb extra_flag
                 nm3="$(app_name system "${T_URL[$i3]}")"
                 [[ " ${sys_names[*]} " == *" $nm3 "* ]] || continue
                 t3="$(remote_target "${T_URL[$i3]}" "${T_OPTS[$i3]}" || true)"; t3="${t3%%$'\t'*}"
-                if [[ -n $t3 && " $(outdated_scopes "${T_URL[$i3]}" "${T_OPTS[$i3]}" "$t3") " != *" system "* ]]; then
+                if [[ -n $t3 && "$(scope_state system "${T_URL[$i3]}" "${T_OPTS[$i3]}" "$t3")" == current ]]; then
                     continue
                 fi
                 left+=("$nm3")
@@ -2380,6 +2486,9 @@ dispatch() { # verb extra_flag
         # root's own timer: no password to wait for, and no more than the
         # helper would do for anyone else — signed releases only
         as_root_kiwi "$verb" --system --quiet --signed-only -- "${sys_names[@]}" 9>&- || rc=1
+        # root just ran: without this the user halves below were judged by the
+        # state from before, waited, and followed only on the next run (N05)
+        sys_state_reload
         sys_names=()
     fi
     if [[ ${#sys_names[@]} -gt 0 && ${KIWI_UNATTENDED:-0} == 1 ]]; then
@@ -2457,9 +2566,10 @@ cmd_list() {
     (( nosync )) || sync_all_meta
     if (( check )); then
         # every remote this listing will ask about, asked in parallel first
-        local pu pre=()
-        while IFS=$'\t' read -r pu _; do
+        local pu po pre=()
+        while IFS=$'\t' read -r pu po; do
             [[ -z $pu ]] && continue
+            is_orphan "${po:-}" && continue
             if is_installed_any "$pu" || [[ -d "$(meta_dir)/$(dir_name "$pu")/.git" ]]; then pre+=("$pu"); fi
         done < <(app_entries)
         prefetch_remotes ${pre[@]+"${pre[@]}"}
@@ -2528,7 +2638,8 @@ cmd_list() {
                     fi
                 done
             fi
-            if (( check )); then
+            # a source no list names is not asked about updates (N07)
+            if (( check )) && ! is_orphan "$opts"; then
                 target="$(remote_target "$url" "$opts" || true)"
                 IFS=$'\t' read -r tsha tref <<<"$target"
                 if [[ -z ${tsha:-} ]]; then status="unreachable"
@@ -2562,6 +2673,7 @@ cmd_list() {
             [[ $status == update-available ]] && col="$c_ylw"
             [[ $status == installed ]] && col="$c_grn"
             [[ $status == partial ]] && col="$c_ylw"
+            is_orphan "$opts" && desc="[no longer in any list] $desc"
             printf '%-20s %-12s %-22s %-9s %s%-17s%s %s\n' \
                 "$name" "$lbl" "$comp" "$ver" "$col" "$status" "$c_off" "$desc"
         fi
@@ -2634,6 +2746,7 @@ origin_label() { # list file -> "your list" | "system list" | "catalog NAME"
         "") echo "" ;;
         "$USER_LIST") echo "your list" ;;
         "$SYS_LIST")  echo "system list" ;;
+        installed)    echo "no longer listed" ;;
         */apps.list)  echo "catalog $(catalog_meta "$(dirname "$src")" NAME "$(basename "$(dirname "$src")")")" ;;
         *)            echo "$src" ;;
     esac
@@ -2647,6 +2760,7 @@ dep_app() { # word dependent_url
     [[ -n $homes ]] || return 1
     while IFS=$'\t' read -r src u o; do
         [[ -n $u && "$(dir_name "$u")" == "$word" ]] || continue
+        is_orphan "$o" && continue       # nothing is installed from a source no list names
         if [[ "$(entry_opt "$o" local 0)" != 1 ]] && ! grep -qxF -- "$src" <<<"$homes"; then
             continue
         fi
@@ -3190,6 +3304,7 @@ FROM_URLS=()       # install --from <url>: from kiwi <= 2.3; since 2.4 only chec
 DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=()   # plan_deps results
 ARGS=()
 CMD=""
+NOT_DONE=0         # collect_targets left out something that was asked for by name
 
 # Options may appear anywhere, the command included, and an unknown one is an
 # error. Options used to be read only from $2 onwards, so `kiwi --quiet list`
@@ -3264,6 +3379,14 @@ if (( KIWI_SYSTEM )); then
         *) die "'$CMD' is not something root's part of kiwi does. Run it as yourself: kiwi $CMD
   (to use all of kiwi as root, install it for root: run get-kiwi.sh as root)" ;;
     esac
+    # ...and in the system scope, said or not (N04). Without --system this
+    # program picked BOTH scopes for an app that declares both, and installed
+    # a "user" part into /root/.local; `pin` wrote /root/.config's list, which
+    # nothing here reads. Root's own apps are the business of a kiwi installed
+    # for root, which is another program.
+    [[ $SCOPE_FILTER == user ]] && die "root's part of kiwi works on the system scope only, so --user means nothing here.
+  For apps of root's own, install kiwi for root (run get-kiwi.sh as root) and use that."
+    SCOPE_FILTER=system
 fi
 
 command -v git >/dev/null 2>&1 || die "git is required: $(pkg_hint git)"

@@ -1933,11 +1933,146 @@ if [[ -f /tmp/kt-n03-break ]]; then mkdir -p "$KIWI_APP_DIR/.kiwi-installed.tmp"
 }
 
 
+t_N04() { # root's program works on the system scope, said or not (fixplan N04)
+    local r=() u rc sm=/var/lib/kiwi-updater/repos/n4/.kiwi-installed rootuser=/root/.local/share/kiwi-updater/repos/n4
+    rm -rf /root/.local /root/.config/kiwi-updater
+    mkapp a n4 "user system"
+    # from a catalog root follows: an entry with no scope filter of its own
+    u="$(rootfix a n4)"; mkcat c n4cat "$u"
+    mkdir -p /etc/kiwi-updater; rootfix c n4cat > /etc/kiwi-updater/catalogs.list
+    kr install n4 >/dev/null 2>&1
+    [[ -f $sm && ! -e $rootuser ]] && r+=("install=system-only") || r+=("install=$([[ -e $rootuser ]] && echo also-user || echo nothing)")
+    kr pin n4 v1.0.0 >/dev/null 2>&1
+    grep -q 'ref=v1.0.0' /etc/kiwi-updater/apps.list && [[ ! -e /root/.config/kiwi-updater/apps.list ]] &&
+        r+=("pin=roots-list") || r+=("pin=elsewhere")
+    kr unpin n4 >/dev/null 2>&1
+    grep -q 'ref=' /etc/kiwi-updater/apps.list && r+=("unpin=no") || r+=("unpin=roots-list")
+    kr install --user n4 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $rootuser ]] && r+=("--user=refused") || r+=("--user=taken")
+    kr uninstall n4 >/dev/null 2>&1
+    [[ ! -e $sm ]] && r+=("uninstall=system") || r+=("uninstall=no")
+    # the same through /usr/local/bin/kiwi, as `sudo kiwi install n4` reaches it
+    rootkiwi
+    env -i HOME=/root USER=root PATH=$STUBS:/usr/local/bin:/usr/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 kiwi install n4 </dev/null >/dev/null 2>&1
+    [[ -f $sm && ! -e $rootuser ]] && r+=("shim=system-only") || r+=("shim=other")
+    rm -rf /root/.local /root/.config/kiwi-updater
+    f() { [[ " ${r[*]} " == *" install=system-only pin=roots-list unpin=roots-list --user=refused uninstall=system shim=system-only "* ]]; }
+    check N04 "${r[*]}" f
+}
+
+t_N05() { # the user half moves only when the root half is known to be on its release (fixplan N05)
+    local r=() u rc
+    rm -rf /root/.local /root/.config/kiwi-updater
+    mkapp a n5 "user system"; resign a n5 v1.0.0 $KEYA
+    mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater/repos
+    rootkiwi
+    install -Dm755 $W/data/kiwi-system-update /usr/local/libexec/kiwi-system-update
+    u="$(rootfix a n5)"; echo "$u" > /etc/kiwi-updater/apps.list
+    ku add "$u" >/dev/null
+    ku install n5 --user >/dev/null 2>&1; kr install --system n5 >/dev/null 2>&1
+    um() { head -1 "$(urepo n5)/.kiwi-installed" 2>/dev/null; }
+    sm() { head -1 /var/lib/kiwi-updater/repos/n5/.kiwi-installed 2>/dev/null; }
+    at() { git -C /tmp/kt-work-a-n5 rev-parse "$1^{commit}"; }
+    # root's list pins the root half to a tag its source does not have
+    echo "$u ref=v9.9.9" > /etc/kiwi-updater/apps.list
+    release_signed a n5 v1.1.0 $KEYA; rootfix a n5 >/dev/null
+    ku update n5 >/dev/null 2>&1; rc=$?
+    [[ $(um) == "$(at v1.0.0)" && $(sm) == "$(at v1.0.0)" ]] && r+=("unknown-target:user-waits") || r+=("unknown-target:user-moved")
+    (( rc )) && r+=("rc!=0") || r+=("rc=0")
+    # a pin that exists is a decision: each half on its own target is no reason to wait
+    echo "$u ref=v1.0.0" > /etc/kiwi-updater/apps.list
+    ku update n5 >/dev/null 2>&1; rc=$?
+    [[ $(um) == "$(at v1.1.0)" && $(sm) == "$(at v1.0.0)" && $rc -eq 0 ]] && r+=("own-pins:user-moves") || r+=("own-pins:rc$rc")
+    # root's own kiwi, unattended: the root half first, and the user half in the SAME run
+    echo "$u" > /etc/kiwi-updater/apps.list
+    kr update --system n5 >/dev/null 2>&1
+    rk() { env -i HOME=/root USER=root PATH=$STUBS:/usr/sbin:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} bash $K "$@" </dev/null; }
+    rk add "$u" >/dev/null 2>&1; rk install n5 --user >/dev/null 2>&1
+    release_signed a n5 v1.2.0 $KEYA; rootfix a n5 >/dev/null
+    KENV="KIWI_UNATTENDED=1" rk update --all >/dev/null 2>&1; rc=$?
+    [[ $(sm) == "$(at v1.2.0)" && "$(head -1 /root/.local/share/kiwi-updater/repos/n5/.kiwi-installed)" == "$(at v1.2.0)" && $rc -eq 0 ]] &&
+        r+=("roots-kiwi:one-run") || r+=("roots-kiwi:rc$rc,second-run-needed")
+    rm -rf /root/.local /root/.config/kiwi-updater
+    f() { [[ " ${r[*]} " == *" unknown-target:user-waits rc!=0 own-pins:user-moves roots-kiwi:one-run "* ]]; }
+    check N05 "${r[*]}" f
+}
+
+t_N06() { # an app of both scopes keeps both when root registers its source (fixplan N06)
+    local r=() o rc url=https://kiwi.test/a/n6.git
+    mkapp a n6 "user system"
+    mkcat c n6cat $url
+    ku catalog add $GITROOT/c/n6cat.git >/dev/null 2>&1
+    sc() { ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' '$1=="n6"{print $2}' | tr ' ' '+'; }
+    ku list >/dev/null 2>&1
+    r+=("listed:$(sc)")
+    # what `kiwi add --system <url>` leaves behind, before anything is installed
+    mkdir -p /etc/kiwi-updater; echo "$url" > /etc/kiwi-updater/apps.list
+    r+=("registered:$(sc)")
+    o="$(ku install n6 --user --dry-run 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'user scope' <<<"$o" && r+=("--user=target") || r+=("--user=none")
+    ku install n6 --user >/dev/null 2>&1; kr install --system n6 >/dev/null 2>&1
+    [[ -f $(urepo n6)/.kiwi-installed && -f /var/lib/kiwi-updater/repos/n6/.kiwi-installed ]] && r+=("installed=both") || r+=("installed=not-both")
+    # a scope= somebody wrote in root's list still means what it says
+    mkapp a n6x "user system"
+    ( cd /tmp/kt-cat-c-n6cat && echo https://kiwi.test/a/n6x.git >> apps.list && git commit -qam more && git push -q $GITROOT/c/n6cat.git HEAD )
+    echo "https://kiwi.test/a/n6x.git scope=system" >> /etc/kiwi-updater/apps.list
+    ku list >/dev/null 2>&1
+    r+=("explicit:$(ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' '$1=="n6x"{print $2}' | tr ' ' '+')")
+    f() { [[ " ${r[*]} " == *" listed:user+system registered:user+system --user=target installed=both explicit:system "* ]]; }
+    check N06 "${r[*]}" f
+}
+
+t_N07() { # what is installed can be listed and removed when no list names it any more (fixplan N07)
+    local r=() rc cat=$GITROOT/c/n7cat.git line
+    mkapp a n7a user 'echo "$1" >> /tmp/kt-n07.log'
+    mkapp a n7b user 'echo "$1" >> /tmp/kt-n07.log'
+    mkcat c n7cat $GITROOT/a/n7a.git $GITROOT/a/n7b.git
+    ku catalog add $cat >/dev/null 2>&1
+    ku install n7a n7b >/dev/null 2>&1
+    row() { ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' -v n="$1" '$1==n{print $4"/"$16}' | tr ' ' '-'; }
+    # the catalog drops one app upstream
+    ( cd /tmp/kt-cat-c-n7cat && echo $GITROOT/a/n7a.git > apps.list && git commit -qam drop && git push -q $cat HEAD )
+    ku sync >/dev/null 2>&1
+    r+=("dropped:$(row n7b)")
+    # listed again by the user: an ordinary app once more
+    ku add $GITROOT/a/n7b.git >/dev/null 2>&1
+    r+=("relisted:$(row n7b)")
+    # the only catalog goes
+    ku catalog remove $cat >/dev/null 2>&1
+    r+=("no-catalog:$(row n7a)")
+    release a n7a v2.0.0
+    local v1; v1="$(head -1 "$(urepo n7a)/.kiwi-installed")"
+    ku update n7a >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && "$(head -1 "$(urepo n7a)/.kiwi-installed")" == "$v1" ]] && r+=("update=held") || r+=("update=ran(rc$rc)")
+    ku update --all >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && "$(head -1 "$(urepo n7a)/.kiwi-installed")" == "$v1" ]] && r+=("update-all=skips") || r+=("update-all=rc$rc")
+    ku install n7a >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("install=refused") || r+=("install=ran")
+    line="$(ku check 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && ! grep -q n7a <<<"$line" && r+=("check=not-asked") || r+=("check=asked(rc$rc)")
+    # offline: its source is gone altogether, and it still uninstalls from its own clone
+    mv $GITROOT/a/n7a.git $GITROOT/a/n7a.gone; rm -f /tmp/kt-n07.log
+    ku uninstall n7a --purge >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && ! -d $(urepo n7a) && "$(cat /tmp/kt-n07.log 2>/dev/null)" == uninstall ]] && r+=("uninstall=offline") || r+=("uninstall=rc$rc")
+    grep -qs n7a $TH/.config/kiwi-updater/apps.list && r+=("lists=CHANGED") || r+=("lists=untouched")
+    # root's scope: the user sees it, root removes it
+    mkapp a n7s system
+    mkdir -p /etc/kiwi-updater; rootfix a n7s > /etc/kiwi-updater/apps.list
+    kr install --system n7s >/dev/null 2>&1
+    : > /etc/kiwi-updater/apps.list
+    r+=("system:$(row n7s)")
+    kr uninstall --system n7s >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && ! -d /var/lib/kiwi-updater/repos/n7s ]] && r+=("system-uninstall=ok") || r+=("system-uninstall=rc$rc")
+    f() { [[ " ${r[*]} " == *" dropped:installed/no-longer-listed relisted:installed/your-list no-catalog:installed/no-longer-listed update=held update-all=skips install=refused check=not-asked uninstall=offline lists=untouched system:installed/no-longer-listed system-uninstall=ok "* ]]; }
+    check N07 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
-         N01 N02 N03; do run $t; done
+         N01 N02 N03 N04 N05 N06 N07; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

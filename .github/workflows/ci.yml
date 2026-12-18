@@ -23,6 +23,8 @@ jobs:
           PYTHONPATH=src python3 -c "import kiwi_apps.ui.main"
       - name: Kiwi Apps' settings move out of gui.conf
         run: bash tests/gui-settings.sh
+      - name: Kiwi Apps' job logic
+        run: bash tests/gui-jobs.sh
       - name: release gate — version agrees, scripts executable in git
         run: bash tests/check-version.sh
 

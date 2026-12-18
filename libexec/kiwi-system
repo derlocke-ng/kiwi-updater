@@ -686,6 +686,24 @@ meta_to_target() { # dir url opts   (a clone nothing is installed from)
         # a preview does not move a clone that exists: it reads a copy of its own
         rm -f "$1"
         git_net clone --quiet --depth 1 -- "$2" "$1" 2>/dev/null || return 0
+    elif (( ! DRY_RUN && ! LOCK_HELD )); then
+        # "Nothing is installed from this clone" is true until an install of
+        # it starts: its marker comes last (review F-22). An install holds the
+        # scope's lock, so a refresh takes it shared, without waiting, and
+        # leaves the clone alone when it cannot. Shared: the listing's own
+        # refreshes run side by side.
+        local lf; if [[ $SIDE -eq 0 ]]; then lf="$SYS_DATA_DIR/lock"; else lf="$USER_DATA_DIR/lock"; fi
+        mkdir -p "${lf%/*}" 2>/dev/null || return 0
+        (
+            exec 8<>"$lf" || exit 0
+            flock -s -n 8 || exit 0
+            [[ -f "$1/.kiwi-installed" ]] && exit 0
+            checkout_target "$1" "$sha" "$ref" 8>&- || {
+                git_net -C "$1" fetch --quiet --tags origin 2>/dev/null 8>&-
+                checkout_target "$1" "$sha" "$ref" 8>&-; } ||
+                warn "could not bring the cached details of $(dir_name "$2") to $ref"
+        )
+        return 0
     fi
     # by name first: one ref, one commit. Every tag with its history only if
     # that was not enough.
@@ -1239,7 +1257,7 @@ is_installed() { # scope url
 
 # marker records the installed commit plus whether GUI parts were installed
 # (the effective KIWI_GUI decision) — so listings and updates stay consistent
-write_marker() { # repo_dir
+write_marker() { # repo_dir [commit]
     # Both values BEFORE the file is opened. `>` truncates it, and
     # effective_gui reads the previous gui= line out of that same file to keep
     # a cli-only install cli-only — so the old value was already gone and the
@@ -1248,9 +1266,15 @@ write_marker() { # repo_dir
     #
     # Temp file plus mv, so an interrupted write cannot leave a marker with a
     # commit and no flavour.
+    #
+    # The commit is the one kiwi checked out BEFORE the installer ran, handed
+    # in by the caller (review F-22). Read from the checkout afterwards, it
+    # was whatever the checkout had become: a `kiwi list --check` during a
+    # first install moved the clone to a newer release, and that release was
+    # recorded for an installer that had run the older one.
     local g h
     g="$(effective_gui "$1")"
-    h="$(local_head "$1")"
+    h="${2:-$(local_head "$1")}"
     printf '%s\ngui=%s\n' "$h" "$g" > "$1/.kiwi-installed.tmp" &&
         chmod 644 "$1/.kiwi-installed.tmp" &&
         mv -f "$1/.kiwi-installed.tmp" "$1/.kiwi-installed"
@@ -1496,7 +1520,9 @@ Retry, or raise KIWI_LOCK_WAIT (currently ${wait_s}s)."
 
     # record who holds it, so the next caller can say something useful
     printf '%s pid=%s started=%s\n' "$me" "$$" "$(date -Is 2>/dev/null)" > "$lock"
+    LOCK_HELD=1
 }
+LOCK_HELD=0        # this process holds a scope lock: it is the one install running
 
 # ---------- packages, said the way this distro says them (PORTPLAN K6) -------
 # kiwi runs on Fedora Atomic, Fedora, Debian, Ubuntu, Arch, openSUSE and
@@ -1934,6 +1960,7 @@ install_one() { # scope url opts
         restore_installed "$(scope_dir "$scope" "$url")" 2>/dev/null || true
     fi
     local dir; dir="$(sync_repo "$scope" "$url" "$opts")" || return 1
+    local want; want="$(local_head "$dir")"      # what sync_repo checked out: this is what gets installed
 
     # The manifest is the authority on which scopes an app needs; this is only
     # a sanity check for a repo that changed its mind since it was listed.
@@ -1983,7 +2010,7 @@ install_one() { # scope url opts
         back_to_recorded "$dir" "$before"; RUN_GUI=""
         return 1
     }
-    record_installed "$dir" "$(app_name "$scope" "$url")" "$before" || { RUN_GUI=""; return 1; }
+    record_installed "$dir" "$(app_name "$scope" "$url")" "$before" "$want" || { RUN_GUI=""; return 1; }
     RUN_GUI=""
     info "${c_grn}$(app_name "$scope" "$url") ${action%e}ed${c_off} (${scope}, $(manifest_get "$dir" VERSION "?"))"
 }
@@ -2002,8 +2029,13 @@ back_to_recorded() { # repo_dir recorded_sha ("" = it was not installed: nothing
 # written (a full disk, a read-only folder) used to go unnoticed: `set -e`
 # does not apply inside a function called on the left of ||, so the run
 # printed "installed" and exited 0 with no marker, or with the old one (N03).
-record_installed() { # repo_dir name recorded_sha_before
-    write_marker "$1" && return 0
+record_installed() { # repo_dir name recorded_sha_before installed_sha
+    # the checkout was moved while the installer ran: back on what was installed
+    if [[ -n ${4:-} && "$(local_head "$1")" != "$4" ]]; then
+        warn "$2: its clone was moved to another commit while its installer ran — putting it back on ${4:0:12}"
+        checkout_target "$1" "$4" || warn "  could not; the record names ${4:0:12}, and the next update puts the clone right"
+    fi
+    write_marker "$1" "${4:-}" && return 0
     warn "$2: its installer ran, but kiwi could not record that in $1/.kiwi-installed"
     if [[ -n $3 ]]; then
         warn "  the record still names the release from before; the next update runs the installer again"
@@ -2307,7 +2339,8 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     # update --gui app` on a cli-only install said "up to date" and kept gui=0.
     local regui=0
     [[ -n $GUI_CHOICE && "$(marker_gui "$scope" "$url")" != "$GUI_CHOICE" ]] && regui=1
-    if [[ "$(local_head "$dir")" == "$before" && ${FORCE:-0} -eq 0 && $regui -eq 0 ]]; then
+    local want; want="$(local_head "$dir")"      # what sync_repo checked out
+    if [[ $want == "$before" && ${FORCE:-0} -eq 0 && $regui -eq 0 ]]; then
         log "$name is up to date"
         return 0
     fi
@@ -2317,7 +2350,7 @@ update_one() { # scope url opts   (appends to global UPDATED array)
         back_to_recorded "$dir" "$before"; RUN_GUI=""
         return 1
     }
-    record_installed "$dir" "$name" "$before" || { RUN_GUI=""; return 1; }
+    record_installed "$dir" "$name" "$before" "$want" || { RUN_GUI=""; return 1; }
     RUN_GUI=""
     local ver; ver="$(manifest_get "$dir" VERSION "?")"
     if (( regui )) && [[ "$(local_head "$dir")" == "$before" ]]; then
@@ -2944,7 +2977,7 @@ dep_app() { # word dependent_url
 #   DEPS_MISSING   commands that are missing and that no kiwi app provides
 plan_deps() { # scope url "a b c"
     local scope="$1" url="$2" d line u o dd
-    DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=()
+    DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=(); DEP_UNREACHABLE=()
     split_words "$(deps_missing "$3" "$scope")"     # looked up in the installer's PATH
     local -a need=(${WORDS[@]+"${WORDS[@]}"})
     for d in ${need[@]+"${need[@]}"}; do
@@ -2955,7 +2988,9 @@ plan_deps() { # scope url "a b c"
         is_installed "$scope" "$u" && continue
         if ! dd="$(sync_meta "$u" "$o")"; then
             warn "cannot reach $u, which $(dir_name "$url") needs"
-            DEPS_MISSING+=("$d"); continue
+            # missing, AND known to be a kiwi app: not a plain command whose
+            # absence the installer may cope with (review F-25)
+            DEPS_MISSING+=("$d"); DEP_UNREACHABLE+=("$d"); continue
         fi
         if [[ " $(effective_scopes "$dd" "$o" "$u") " == *" $scope "* ]]; then
             DEP_APPS+=("$line")
@@ -2973,6 +3008,7 @@ ensure_deps() { # scope url "a b c"
     # copies: the installs below recurse into plan_deps and reset the globals
     local -a apps=(${DEP_APPS[@]+"${DEP_APPS[@]}"}) other=(${DEP_ELSEWHERE[@]+"${DEP_ELSEWHERE[@]}"})
     local -a missing=(${DEPS_MISSING[@]+"${DEPS_MISSING[@]}"}) failed=()
+    local -a unreach=(${DEP_UNREACHABLE[@]+"${DEP_UNREACHABLE[@]}"})
     for n in ${other[@]+"${other[@]}"}; do
         warn "$(dir_name "$url") needs $n, which installs in a different scope."
         warn "  install it first:  kiwi install $n"
@@ -2998,6 +3034,12 @@ ensure_deps() { # scope url "a b c"
     # a marker and exit 0 — a module copied in beside a program that is not
     # there. A missing plain command is still only a warning: kiwi cannot know
     # what the installer does about it.
+    # A kiwi app whose source did not answer was never attempted, so it was
+    # not in that list: the dependent got a warning and a marker (review F-25).
+    if [[ ${#unreach[@]} -gt 0 ]]; then
+        warn "$(dir_name "$url") was not installed: it needs ${unreach[*]}, a kiwi app whose source could not be reached"
+        return 1
+    fi
     if [[ ${#failed[@]} -gt 0 ]]; then
         warn "$(dir_name "$url") was not installed: it needs ${failed[*]}, which did not install"
         return 1
@@ -3490,7 +3532,7 @@ PORCELAIN=0
 DRY_RUN=0
 GUI_CHOICE=""      # ""=auto/keep, 0=cli-only, 1=with-gui (install/update)
 FROM_URLS=()       # install --from <url>: from kiwi <= 2.3; since 2.4 only checked, never recorded
-DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=()   # plan_deps results
+DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=(); DEP_UNREACHABLE=()   # plan_deps results
 ARGS=()
 CMD=""
 NOT_DONE=0         # collect_targets left out something that was asked for by name

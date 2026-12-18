@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/repro.sh — reproduces the findings in FIXPLAN.md, FIXPLAN-2.4.md, FIXPLAN-2.10.md and fixplan.md
+# tests/repro.sh — reproduces the findings in FIXPLAN.md, FIXPLAN-2.4.md, FIXPLAN-2.10.md, fixplan.md and the review of 2026-12-18
 # against the working tree.
 #
 # Every check asserts BEHAVIOUR, not message text, so it prints
@@ -2286,7 +2286,9 @@ t_N14() { # --gui and --cli-only are acted on and remembered, also on the instal
     ( cd $w && git init -q && git commit -q --allow-empty -m x )
     # shellcheck disable=SC2034,SC1090  # read by the function sourced out of install.sh
     sm() { ( CLI_ONLY=${2:-0}; [[ -n ${1:-} ]] && KIWI_GUI=$1 || unset KIWI_GUI
-             source <(sed -n '/^self_marker() {/,/^}/p' $W/install.sh); self_marker $w; sed -n 's/^gui=//p' $w/.kiwi-installed | tr -d '\n'; echo "/$(wc -l < $w/.kiwi-installed)" ); }
+             unset KIWI_SCOPE; SELF_PENDING=()
+             source <(sed -n '/^self_marker() {/,/^}/p; /^self_markers_commit() {/,/^}/p' $W/install.sh)
+             self_marker $w; self_markers_commit 0; sed -n 's/^gui=//p' $w/.kiwi-installed | tr -d '\n'; echo "/$(wc -l < $w/.kiwi-installed)" ); }
     r+=("self:none=$(sm)")
     r+=("cli-only=$(sm "" 1)")
     r+=("kept=$(sm)")
@@ -2297,11 +2299,96 @@ t_N14() { # --gui and --cli-only are acted on and remembered, also on the instal
 }
 
 
+t_F21() { # kiwi's own marker is written when its install has succeeded, not in the middle (review F-21)
+    local r=() rc w=/tmp/kt-work-self-kiwi d v1 v2 unit=$TH/.config/systemd/user/kiwi-updater.service
+    # kiwi-updater itself as an app: the tree under test, with two releases
+    rm -rf $w; mkdir -p $w $GITROOT/self; cp -r $W/. $w/
+    ( cd $w && git init -q && git add -A && git commit -qm one && git tag -a v1.0.0 -m v1.0.0 &&
+      git clone -q --bare . $GITROOT/self/kiwi-updater.git && git remote add origin $GITROOT/self/kiwi-updater.git )
+    chown -R $T $GITROOT/self $w
+    ulist $GITROOT/self/kiwi-updater.git
+    ku install kiwi-updater --cli-only >/dev/null 2>&1
+    d="$(urepo kiwi-updater)"; v1="$(git -C $w rev-parse 'v1.0.0^{commit}')"
+    [[ "$(head -1 "$d/.kiwi-installed" 2>/dev/null)" == "$v1" && -f $unit ]] && r+=("installed=v1") || r+=("installed=no")
+    ( cd $w && git commit -q --allow-empty -m two && git tag -a v2.0.0 -m v2.0.0 && git push -q origin HEAD --tags )
+    v2="$(git -C $w rev-parse 'v2.0.0^{commit}')"
+    # `install` fails on the service file, as with a unit folder that cannot be written
+    printf '#!/bin/sh\ncase "$*" in *kiwi-updater.service*) [ -f /tmp/kt-f21-fail ] && exit 1 ;; esac\nexec %s "$@"\n' \
+        "$(PATH=/usr/bin:/bin command -v install)" > $STUBS/install; chmod +x $STUBS/install
+    touch /tmp/kt-f21-fail; rm -f $unit
+    ku update kiwi-updater >/dev/null 2>&1; rc=$?
+    r+=("failed:rc$( ((rc)) && echo '!=0' || echo '=0'),marker=$([[ $(head -1 "$d/.kiwi-installed") == "$v1" ]] && echo v1 || echo OTHER),tree=$([[ $(git -C "$d" rev-parse HEAD) == "$v1" ]] && echo v1 || echo OTHER)")
+    rm -f /tmp/kt-f21-fail
+    ku update kiwi-updater >/dev/null 2>&1; rc=$?
+    r+=("retry:rc=$rc,marker=$([[ $(head -1 "$d/.kiwi-installed") == "$v2" ]] && echo v2 || echo OTHER),unit=$([[ -f $unit ]] && echo written || echo MISSING),gui=$(sed -n 's/^gui=//p' "$d/.kiwi-installed")")
+    rm -f $STUBS/install
+    # by hand (get-kiwi.sh's way): the marker appears only when the script got to its end
+    local h=/tmp/kt-f21-home; rm -rf $h; mkdir -p $h; chown $T $h
+    hk() { runuser -u $T -- env -i HOME=$h USER=$T PATH=$STUBS:/usr/bin:/bin bash $d/install.sh install --cli-only </dev/null >/dev/null 2>&1; }
+    printf '#!/bin/sh\ncase "$*" in *kiwi-updater.service*) exit 1 ;; esac\nexec %s "$@"\n' \
+        "$(PATH=/usr/bin:/bin command -v install)" > $STUBS/install; chmod +x $STUBS/install
+    hk; rc=$?
+    r+=("by-hand-failed:rc$( ((rc)) && echo '!=0' || echo '=0'),marker=$([[ -e $h/.local/share/kiwi-updater/repos/kiwi-updater/.kiwi-installed ]] && echo WRITTEN || echo none)")
+    rm -f $STUBS/install
+    hk; rc=$?
+    r+=("by-hand:rc=$rc,marker=$([[ -s $h/.local/share/kiwi-updater/repos/kiwi-updater/.kiwi-installed ]] && echo written || echo MISSING)")
+    rm -rf $h
+    f() { [[ " ${r[*]} " == *" installed=v1 failed:rc!=0,marker=v1,tree=v1 retry:rc=0,marker=v2,unit=written,gui=0 by-hand-failed:rc!=0,marker=none by-hand:rc=0,marker=written "* ]]; }
+    check F21 "${r[*]}" f
+}
+
+t_F22() { # a listing during a first install does not change which release gets recorded (review F-22)
+    local r=() v1 d
+    rm -f /tmp/kt-f22-go /tmp/kt-f22-started; mkfifo /tmp/kt-f22-go; chmod 666 /tmp/kt-f22-go
+    # the installer copies its version, then waits until the test lets it go on
+    mkapp a f22 user 'mkdir -p "$KIWI_PREFIX/share"; sed -n "s/^VERSION=//p" kiwi.manifest > "$KIWI_PREFIX/share/f22-version"
+if [[ ! -f /tmp/kt-f22-nowait ]]; then echo started > /tmp/kt-f22-started; cat /tmp/kt-f22-go > /dev/null; fi'
+    ku add $GITROOT/a/f22.git >/dev/null
+    v1="$(git -C /tmp/kt-work-a-f22 rev-parse 'v1.0.0^{commit}')"; d="$(urepo f22)"
+    ( KENV="KIWI_LOCK_WAIT=60" ku install f22 >/dev/null 2>&1 ) &
+    local pid=$! _
+    for _ in $(seq 100); do [[ -f /tmp/kt-f22-started ]] && break; sleep 0.2; done
+    [[ -f /tmp/kt-f22-started ]] && r+=("installer=paused") || r+=("installer=NOT-STARTED")
+    release a f22 v2.0.0                          # a new release appears meanwhile
+    timeout 60 runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin KIWI_LOCK_WAIT=3 bash $K list --check </dev/null >/dev/null 2>&1
+    ( echo go > /tmp/kt-f22-go ) & wait $pid
+    r+=("files=$(cat $TH/.local/share/f22-version 2>/dev/null)")
+    r+=("marker=$([[ $(head -1 "$d/.kiwi-installed" 2>/dev/null) == "$v1" ]] && echo v1 || echo OTHER)")
+    r+=("tree=$([[ $(git -C "$d" rev-parse HEAD) == "$v1" ]] && echo v1 || echo OTHER)")
+    touch /tmp/kt-f22-nowait
+    ku update f22 >/dev/null 2>&1
+    r+=("update:files=$(cat $TH/.local/share/f22-version 2>/dev/null)")
+    rm -f /tmp/kt-f22-go /tmp/kt-f22-started /tmp/kt-f22-nowait
+    f() { [[ " ${r[*]} " == *" installer=paused files=1.0.0 marker=v1 tree=v1 update:files=2.0.0 "* ]]; }
+    check F22 "${r[*]}" f
+}
+
+t_F25() { # a kiwi app that cannot be reached is a dependency that failed (review F-25)
+    local r=() rc
+    mkapp a f25host user 'echo host >> /tmp/kt-f25.log
+mkdir -p "$KIWI_PREFIX/bin"; printf "#!/bin/sh\n" > "$KIWI_PREFIX/bin/f25host"; chmod +x "$KIWI_PREFIX/bin/f25host"'
+    mkapp a f25plug user 'echo plug >> /tmp/kt-f25.log'
+    ( cd /tmp/kt-work-a-f25plug && printf 'DEPENDS=f25host bash\n' >> kiwi.manifest &&
+      git commit -qam dep && git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
+    mkcat c f25cat $GITROOT/a/f25host.git $GITROOT/a/f25plug.git
+    ku catalog add $GITROOT/c/f25cat.git >/dev/null 2>&1
+    mv $GITROOT/a/f25host.git $GITROOT/a/f25host.gone        # only the dependency is out of reach; nothing of it is cached
+    ku install f25plug >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -qsx plug /tmp/kt-f25.log && [[ ! -f $(urepo f25plug)/.kiwi-installed ]] &&
+        r+=("unreachable:not-installed") || r+=("unreachable:installed(rc$rc)")
+    mv $GITROOT/a/f25host.gone $GITROOT/a/f25host.git
+    ku install f25plug >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && "$(tr '\n' ',' < /tmp/kt-f25.log)" == "host,plug," ]] && r+=("retry=host-first") || r+=("retry=rc$rc")
+    f() { [[ " ${r[*]} " == *" unreachable:not-installed retry=host-first "* ]]; }
+    check F25 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
-         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14; do run $t; done
+         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

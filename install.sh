@@ -296,15 +296,41 @@ has_self_entry() { # list-file -> is any entry a repo called kiwi-updater?
 # the marker kiwi writes after this script then came from detection, and the
 # next self-update on a desktop installed Kiwi Apps (fixplan N14). An explicit
 # choice is recorded; without one, the line that is there stays.
+#
+# The marker says "this release is installed", so it is written when that is
+# true and not before (review F-21). It used to be written here, in the middle
+# of the install: when a later step failed during a self-update, kiwi put its
+# checkout back on the old release, the marker already named the new one, and
+# the next update said "up to date" over an install that had never finished.
+#   - run by kiwi (KIWI_SCOPE is set): kiwi records what it installed, after
+#     this script has succeeded. Nothing is written here;
+#   - run by hand or by get-kiwi.sh: the marker is prepared here and put in
+#     place when the script ends with success (self_markers_commit).
+SELF_PENDING=()
 self_marker() { # clone
+    [[ -z ${KIWI_SCOPE:-} ]] || return 0
     local g=""
     if (( CLI_ONLY )) || [[ ${KIWI_GUI:-} == 0 ]]; then g=0
     elif [[ ${KIWI_GUI:-} == 1 ]]; then g=1
     # (|| true: no marker yet is the first install, not an error; pipefail is on)
     else g="$(sed -n 's/^gui=//p' "$1/.kiwi-installed" 2>/dev/null | head -1 || true)"; fi
-    { git -C "$1" rev-parse HEAD; [[ $g == 0 || $g == 1 ]] && echo "gui=$g"; true; } > "$1/.kiwi-installed.tmp" &&
-        mv -f "$1/.kiwi-installed.tmp" "$1/.kiwi-installed"
+    { git -C "$1" rev-parse HEAD; [[ $g == 0 || $g == 1 ]] && echo "gui=$g"; true; } > "$1/.kiwi-installed.new" &&
+        SELF_PENDING+=("$1")
 }
+self_markers_commit() { # exit status of the script
+    local d
+    for d in ${SELF_PENDING[@]+"${SELF_PENDING[@]}"}; do
+        if [[ $1 -eq 0 ]]; then mv -f "$d/.kiwi-installed.new" "$d/.kiwi-installed"
+        else rm -f "$d/.kiwi-installed.new"; fi
+    done
+    # root's state file lists what is installed by its marker: write it again,
+    # now that kiwi's own is there
+    if [[ $1 -eq 0 && $EUID -eq 0 && ${#SELF_PENDING[@]} -gt 0 && -x /usr/local/libexec/kiwi-system ]]; then
+        /usr/local/libexec/kiwi-system state 2>/dev/null || true
+    fi
+    return 0
+}
+trap 'self_markers_commit $?' EXIT
 
 register_self() { # list-file repos-dir
     local url

@@ -3,6 +3,29 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.2.1 — unreleased
+
+Three faults from an outside review of 3.2.0. All three could leave kiwi's
+record of what is installed ahead of what was installed.
+
+- **A failed update of kiwi itself is tried again.** kiwi's own installer
+  wrote kiwi's marker in the middle of its run. When a later step failed,
+  the marker already named the new release, and the next `kiwi update` said
+  "up to date" over an install that had not finished. Run by kiwi, the
+  installer now leaves the marker to kiwi, which writes it after success.
+  Run by hand or by `get-kiwi.sh`, it writes the marker when it has reached
+  its end.
+- **A listing during a first install no longer changes what gets recorded.**
+  Until an app's marker is written, its clone looked like a plain cache, so
+  a `kiwi list --check` at that moment moved it to a newer release, and
+  that release was recorded for an installer that had run the older one.
+  The marker now records the commit kiwi checked out before the installer
+  started, and a listing leaves clones alone while an install is running.
+- **An app is not installed when a kiwi app it needs cannot be reached.**
+  3.2.0 stopped the install when a needed kiwi app failed to install, but
+  not when its source did not answer: that was a warning, and the dependent
+  was installed and recorded. A missing plain command is still a warning.
+
 ## 3.2.0 — 2026-12-18
 
 Fourteen faults from a review of 3.1.1, in four parts. Three things behave

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/repro.sh — reproduces the findings in FIXPLAN.md, FIXPLAN-2.4.md and FIXPLAN-2.10.md
+# tests/repro.sh — reproduces the findings in FIXPLAN.md, FIXPLAN-2.4.md, FIXPLAN-2.10.md and fixplan.md
 # against the working tree.
 #
 # Every check asserts BEHAVIOUR, not message text, so it prints
@@ -1779,10 +1779,165 @@ t_DP() { # packages are offered only when one of them is missing; the scopes war
     check DP "${r[*]}" f
 }
 
+# everything kiwi keeps, as one hash: names, and the contents of every file
+snap() {
+    { find $TH/.config/kiwi-updater $TH/.local/share/kiwi-updater /etc/kiwi-updater /var/lib/kiwi-updater \
+           \( -type f -o -type l -o -type d \) 2>/dev/null | sort
+      find $TH/.config/kiwi-updater $TH/.local/share/kiwi-updater /etc/kiwi-updater /var/lib/kiwi-updater \
+           -type f -exec sha256sum {} + 2>/dev/null | sort; } | sha256sum
+}
+
+t_N01() { # --dry-run changes nothing, and a command without a preview refuses it (fixplan N01)
+    local r=() o rc cat=$GITROOT/c/n01cat.git before
+    mkapp a n01a user 'touch /tmp/kt-n01-ran'
+    mkapp a n01cold user 'touch /tmp/kt-n01-ran'
+    mkapp a n01both "user system" 'touch /tmp/kt-n01-ran'
+    mkapp a n01new user 'touch /tmp/kt-n01-ran'
+    mkcat c n01cat $GITROOT/a/n01a.git $GITROOT/a/n01cold.git $GITROOT/a/n01both.git
+    ku catalog add $cat >/dev/null 2>&1
+    ku install n01a >/dev/null 2>&1; rm -f /tmp/kt-n01-ran; : > $ESC
+    # the catalog changes upstream, and the installed app gets a release
+    ( cd /tmp/kt-cat-c-n01cat && echo $GITROOT/a/n01new.git >> apps.list && git commit -qam more &&
+      git push -q $cat HEAD )
+    release a n01a v2.0.0
+    before="$(snap)"
+    # previews: a cold cache, the changed catalog, an update, a purge, the system part
+    o="$(ku install n01cold --dry-run 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'install.sh' <<<"$o" && r+=("cold=shown") || r+=("cold=rc$rc")
+    o="$(ku install n01new --dry-run 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'n01new' <<<"$o" && r+=("changed-catalog=shown") || r+=("changed-catalog=rc$rc")
+    o="$(ku update --dry-run 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'v2.0.0' <<<"$o" && r+=("update=shown") || r+=("update=rc$rc")
+    ku uninstall n01a --purge --dry-run >/dev/null 2>&1; rc=$?
+    (( rc == 0 )) && r+=("purge=shown") || r+=("purge=rc$rc")
+    o="$(ku install n01both --system --dry-run 2>&1)"; rc=$?
+    [[ $rc -eq 0 ]] && grep -q 'system scope' <<<"$o" && r+=("system=shown") || r+=("system=rc$rc")
+    # a real path in the plan, not the preview's own folder
+    grep -q 'kiwi-dry' <<<"$o" && r+=("paths=temporary") || r+=("paths=real")
+    # commands with no preview: refused, with the option named, before doing anything
+    local refused=0 c
+    for c in "catalog remove $cat" "catalog add $GITROOT/c/other.git" "pin n01a v1.0.0" \
+             "config auto-deps yes" "add $GITROOT/a/n01new.git" "sync" "unpin n01a"; do
+        # shellcheck disable=SC2086  # the words of a command line
+        o="$(ku $c --dry-run 2>&1)"; rc=$?
+        if [[ $rc -ne 0 ]] && grep -q -- '--dry-run' <<<"$o"; then refused=$((refused+1)); fi
+    done
+    r+=("refused=$refused/7")
+    [[ "$(snap)" == "$before" ]] && r+=("trees=same") || r+=("trees=CHANGED")
+    [[ ! -e /tmp/kt-n01-ran ]] && r+=("installers=0") || r+=("installers=RAN")
+    [[ ! -s $ESC ]] && r+=("root=not-asked") || r+=("root=ASKED")
+    compgen -G '/tmp/kiwi-dry.*' >/dev/null && r+=("tmp=LEFT") || r+=("tmp=gone")
+    f() { [[ " ${r[*]} " == *" cold=shown changed-catalog=shown update=shown purge=shown system=shown paths=real refused=7/7 trees=same installers=0 root=not-asked tmp=gone "* ]]; }
+    check N01 "${r[*]}" f
+}
+
+# n02app name scope -> an app whose v2 differs from v1 in its script AND in a file
+# beside it; v2's install step fails while /tmp/kt-n02-fail is there
+n02app() {
+    # one log per scope: root may not append to a file of the test user's in /tmp
+    mkapp a "$1" "$2" 'echo "$1 $(cat support.txt)" >> /tmp/kt-n02-$KIWI_SCOPE.log
+if [[ $1 != uninstall && -f /tmp/kt-n02-fail && $(cat support.txt) == two ]]; then exit 1; fi'
+    ( cd /tmp/kt-work-a-"$1" && echo one > support.txt && git add -A && git commit -qm support &&
+      git tag -f -a v1.0.0 -m v1.0.0 >/dev/null && git push -q -f origin HEAD --tags )
+}
+n02v2() { # name
+    ( cd /tmp/kt-work-a-"$1" && echo two > support.txt &&
+      sed -i '3i echo SCRIPT2 >> /tmp/kt-n02-$KIWI_SCOPE.log' install.sh )
+    release a "$1" v2.0.0
+}
+
+t_N02() { # after a failed update the installed release is still what kiwi describes and removes (fixplan N02)
+    local r=() v1 d line rc
+    n02app n2 user; n02app n2b user
+    ku add $GITROOT/a/n2.git >/dev/null; ku add $GITROOT/a/n2b.git >/dev/null
+    ku install n2 n2b >/dev/null 2>&1
+    v1="$(git -C /tmp/kt-work-a-n2 rev-parse 'v1.0.0^{commit}')"; d="$(urepo n2)"
+    n02v2 n2; n02v2 n2b
+    ver() { ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' -v n="$1" '$1==n{print $5}'; }
+    state() { echo "marker=$([[ $(head -1 "$d/.kiwi-installed") == "$v1" ]] && echo v1 || echo OTHER),tree=$([[ $(git -C "$d" rev-parse HEAD) == "$v1" ]] && echo v1 || echo OTHER),listed=$(ver n2)"; }
+    touch /tmp/kt-n02-fail
+    ku update n2 >/dev/null 2>&1; rc=$?
+    r+=("failed-update:rc$( ((rc)) && echo '!=0' || echo '=0'),$(state)")
+    line="$(ku list --check --porcelain 2>/dev/null | awk -F'\t' '$1=="n2"{print $4">"$8}')"
+    r+=("check:$line")
+    ku install n2 >/dev/null 2>&1; rc=$?
+    r+=("failed-reinstall:rc$( ((rc)) && echo '!=0' || echo '=0'),$(state)")
+    # a run killed after the checkout: no handler ran, the tree is ahead of the record
+    runuser -u $T -- git -C "$d" -c advice.detachedHead=false checkout -q v2.0.0
+    r+=("interrupted:listed=$(ver n2)")
+    rm -f /tmp/kt-n02-fail
+    ku update n2 >/dev/null 2>&1; rc=$?
+    r+=("retry:rc=$rc,listed=$(ver n2)")
+    # uninstall, with the tree ahead of the record: v1's script and v1's file beside it
+    runuser -u $T -- git -C "$(urepo n2b)" fetch -q --tags origin
+    runuser -u $T -- git -C "$(urepo n2b)" -c advice.detachedHead=false checkout -q v2.0.0
+    rm -f /tmp/kt-n02-user.log
+    ku uninstall n2b >/dev/null 2>&1
+    r+=("uninstall:$(tr '\n' ',' < /tmp/kt-n02-user.log)")
+    # root's scope: the state file keeps the commit and the version of one release
+    n02app n2s system
+    mkdir -p /etc/kiwi-updater; rootfix a n2s > /etc/kiwi-updater/apps.list
+    kr install --system n2s >/dev/null 2>&1
+    n02v2 n2s; rootfix a n2s >/dev/null
+    touch /tmp/kt-n02-fail
+    kr update --system n2s >/dev/null 2>&1; rc=$?
+    local s1; s1="$(git -C /tmp/kt-work-a-n2s rev-parse 'v1.0.0^{commit}')"
+    line="$(awk -F'\t' '$1=="app" && $2=="n2s"{print ($4==c ? "v1" : "OTHER")"/"$5}' c="$s1" /var/lib/kiwi-updater/state)"
+    r+=("system:rc$( ((rc)) && echo '!=0' || echo '=0'),state=$line")
+    f() { [[ " ${r[*]} " == *" failed-update:rc!=0,marker=v1,tree=v1,listed=1.0.0 check:update-available>v2.0.0 failed-reinstall:rc!=0,marker=v1,tree=v1,listed=1.0.0 interrupted:listed=1.0.0 retry:rc=0,listed=2.0.0 uninstall:uninstall one, system:rc!=0,state=v1/1.0.0 "* ]]; }
+    check N02 "${r[*]}" f
+}
+
+t_N03() { # an install kiwi could not record is not a success (fixplan N03)
+    local r=() rc d v1 n
+    # this app's installer leaves something in the way of its marker while /tmp/kt-n03-break is there
+    mkapp a n3 user 'echo ran >> /tmp/kt-n03.log
+if [[ -f /tmp/kt-n03-break ]]; then mkdir -p "$KIWI_APP_DIR/.kiwi-installed.tmp"; fi'
+    mkapp a n3ok user
+    ku add $GITROOT/a/n3.git >/dev/null; ku add $GITROOT/a/n3ok.git >/dev/null
+    d="$(urepo n3)"; v1="$(git -C /tmp/kt-work-a-n3 rev-parse 'v1.0.0^{commit}')"
+    touch /tmp/kt-n03-break
+    ku install n3 n3ok >/dev/null 2>&1; rc=$?
+    r+=("create:rc$( ((rc)) && echo '!=0' || echo '=0'),marker=$([[ -f $d/.kiwi-installed ]] && echo yes || echo no),other=$([[ -f $(urepo n3ok)/.kiwi-installed ]] && echo installed || echo MISSING)")
+    rm -rf /tmp/kt-n03-break "$d/.kiwi-installed.tmp"
+    ku install n3 >/dev/null 2>&1; rc=$?
+    r+=("create-retry:rc=$rc,marker=$([[ $(head -1 "$d/.kiwi-installed" 2>/dev/null) == "$v1" ]] && echo v1 || echo no)")
+    release a n3 v2.0.0
+    touch /tmp/kt-n03-break
+    ku update n3 >/dev/null 2>&1; rc=$?
+    r+=("replace:rc$( ((rc)) && echo '!=0' || echo '=0'),marker=$([[ $(head -1 "$d/.kiwi-installed") == "$v1" ]] && echo v1 || echo OTHER)")
+    rm -rf /tmp/kt-n03-break "$d/.kiwi-installed.tmp"
+    ku update n3 >/dev/null 2>&1; rc=$?
+    r+=("replace-retry:rc=$rc,listed=$(ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' '$1=="n3"{print $5}')")
+    # root's state file cannot be written: the run says so, the old file stays whole,
+    # and `kiwi state` writes it again without running an installer
+    mkapp a n3s system 'echo ran >> /tmp/kt-n03s.log'
+    mkdir -p /etc/kiwi-updater; rootfix a n3s > /etc/kiwi-updater/apps.list
+    kr install --system n3s >/dev/null 2>&1
+    release a n3s v2.0.0; rootfix a n3s >/dev/null
+    # the real one by its path: Alpine keeps it in /bin, and $STUBS is first in PATH
+    printf '#!/bin/sh\ncase "$*" in *.state.*) [ -f /tmp/kt-n03-nostate ] && exit 1 ;; esac\nexec %s "$@"\n' \
+        "$(PATH=/usr/bin:/bin command -v mktemp)" > $STUBS/mktemp
+    chmod +x $STUBS/mktemp
+    touch /tmp/kt-n03-nostate
+    kr update --system n3s >/dev/null 2>&1; rc=$?
+    sv() { awk -F'\t' '$1=="app" && $2=="n3s"{print $5}' /var/lib/kiwi-updater/state; }
+    r+=("state:rc$( ((rc)) && echo '!=0' || echo '=0'),file=$(head -1 /var/lib/kiwi-updater/state | tr ' ' '-')/$(sv)")
+    rm -f /tmp/kt-n03-nostate
+    n="$(wc -l < /tmp/kt-n03s.log)"
+    kr state >/dev/null 2>&1; rc=$?
+    r+=("rebuild:rc=$rc,file=$(sv),installers=$(( $(wc -l < /tmp/kt-n03s.log) - n ))")
+    rm -f $STUBS/mktemp
+    f() { [[ " ${r[*]} " == *" create:rc!=0,marker=no,other=installed create-retry:rc=0,marker=v1 replace:rc!=0,marker=v1 replace-retry:rc=0,listed=2.0.0 state:rc!=0,file=kiwi-state-1/1.0.0 rebuild:rc=0,file=2.0.0,installers=0 "* ]]; }
+    check N03 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
-         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP; do run $t; done
+         H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
+         N01 N02 N03; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

@@ -72,7 +72,7 @@ Options can go anywhere on the line. `--` ends the options.
 |---|---|
 | `--user`, `--system` | Only that part (scope) of an app. |
 | `--cli-only`, `--gui` | Install without or with the app's desktop parts. kiwi remembers the choice for updates. |
-| `--dry-run` | Say what would happen, change nothing. |
+| `--dry-run` | With `install`, `update`, `uninstall` and `self-update`: say what would happen, change nothing. Any other command refuses it and does nothing. |
 | `--force` | Run the installer even when nothing changed; uninstall even if the uninstaller fails. |
 | `--purge` | With `uninstall`: also remove settings and data. |
 | `--quiet`, `--notify` | Less output; a desktop notification after updates. |

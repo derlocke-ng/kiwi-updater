@@ -138,7 +138,12 @@ sys_state_name() { # dir
 write_state() { # root only: describe every installed system app
     [[ $SIDE -eq 0 && -d $SYS_REPOS ]] || return 0
     local d n tmp tag key fp
-    tmp="$(mktemp "$SYS_DATA_DIR/.state.XXXXXX")" || return 0
+    # A state file that could not be written is a failure the caller hears
+    # about (N03): your own kiwi goes on reading the old one, and would show
+    # system apps as they were before this run. The old file stays whole
+    # (temp file plus rename); `kiwi state` as root writes it again from the
+    # markers, without running any installer.
+    tmp="$(mktemp "$SYS_DATA_DIR/.state.XXXXXX")" || { state_failed; return 1; }
     {
         printf 'kiwi-state 1\nprotocol\t%s\nversion\t%s\n' "$KIWI_PROTOCOL" "$KIWI_VERSION"
         for d in "$SYS_REPOS"/*/; do
@@ -149,9 +154,16 @@ write_state() { # root only: describe every installed system app
             [[ -n $tag ]] && command -v ssh-keygen >/dev/null 2>&1 &&
                 key="$(tag_signer "$d" "$tag")" && fp="$(key_fp "$key")"
             printf 'app\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$(repo_origin "$d")" "$(marker_sha "$d")" \
-                "$(manifest_get "$d" VERSION "")" "$tag" "$fp"
+                "$(installed_manifest_get "$d" VERSION "")" "$tag" "$fp"
         done
-    } > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SYS_STATE" || rm -f "$tmp"
+    # -T: onto a directory of that name, a plain mv would move the file INTO
+    # it and report success
+    } > "$tmp" && chmod 644 "$tmp" && mv -fT "$tmp" "$SYS_STATE" || { rm -f "$tmp"; state_failed; return 1; }
+}
+state_failed() {
+    warn "could not write $SYS_STATE — what your own kiwi shows about system apps is now out of date."
+    warn "  the apps themselves are as this run left them. Once the cause is fixed,"
+    warn "  write it again (no installer runs): sudo kiwi state"
 }
 
 # ---------- paths -----------------------------------------------------------
@@ -385,7 +397,7 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
         fi
         if git -C "$dir" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$f" \
                verify-commit -- "$new" >/dev/null 2>&1; then
-            (( active )) || { : > "$f.signed"; chmod 644 "$f.signed"; }
+            (( active )) || (( DRY_RUN )) || { : > "$f.signed"; chmod 644 "$f.signed"; }
             return 0
         fi
         if (( ! active )) && ! commit_signer "$dir" "$new" >/dev/null; then
@@ -395,7 +407,8 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
         warn "  (if the catalog really changed its key: kiwi catalog trust $name)"
         return 1
     fi
-    if key="$(commit_signer "$dir" "$new")"; then
+    # a preview pins nothing (N01); the run that follows it does
+    if (( ! DRY_RUN )) && key="$(commit_signer "$dir" "$new")"; then
         mkdir -p "$(dirname "$f")"; chmod 755 "$(dirname "$(dirname "$f")")" "$(dirname "$f")" 2>/dev/null
         printf '%s namespaces="git" %s\n' "catalog-$name" "$key" > "$f.tmp" &&
             chmod 644 "$f.tmp" && mv -f "$f.tmp" "$f" && : > "$f.signed" && chmod 644 "$f.signed"
@@ -584,7 +597,7 @@ sync_meta() { # url opts -> repo dir on stdout
         # specific commit — an older tag, a pin — has to be reachable.
         git_net clone --quiet --depth 1 -- "$url" "$dir" 2>/dev/null ||
             git_net clone --quiet -- "$url" "$dir" 2>/dev/null || return 1
-    elif origin_differs "$dir" "$url" && [[ ! -f "$dir/.kiwi-installed" ]]; then
+    elif (( ! DRY_RUN )) && origin_differs "$dir" "$url" && [[ ! -f "$dir/.kiwi-installed" ]]; then
         # nothing was installed from this clone, so it is only a cache: point
         # it at the URL the list actually names
         git -C "$dir" remote set-url origin -- "$url" 2>/dev/null &&
@@ -761,6 +774,7 @@ outdated_scopes() { # url row_opts row_sha -> scope names
 refresh_meta() { # url opts
     local dir t sha
     dir="$(meta_dir)/$(dir_name "$1")"
+    (( DRY_RUN )) && return 0
     [[ -d "$dir/.git" && ! -f "$dir/.kiwi-installed" ]] || return 0
     t="$(remote_target "$1" "${2:-}" || true)"
     [[ -n $t ]] || return 0
@@ -989,8 +1003,11 @@ manifest_get() { # repo_dir key default
 declare -gA MF=()
 manifest_load() { # repo_dir -> MF[KEY]=value
     MF=()
-    local f="$1/$MANIFEST" line k v
-    [[ -f $f ]] || return 0
+    [[ -f $1/$MANIFEST ]] || return 0
+    manifest_parse < "$1/$MANIFEST"
+}
+manifest_parse() { # a manifest on stdin -> MF[KEY]=value
+    local line k v
     while IFS= read -r line || [[ -n $line ]]; do
         [[ $line == [A-Za-z_]*=* ]] || continue
         k="${line%%=*}"
@@ -1000,7 +1017,56 @@ manifest_load() { # repo_dir -> MF[KEY]=value
         v="${v//[[:cntrl:]]/}"
         v="${v%"${v##*[![:space:]]}"}"
         MF[$k]="$v"
-    done < "$f"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# The checkout of an installed app is the release its marker records (N02).
+#
+# One clone is both what kiwi reads an app's details from and what it installs
+# from, and sync_repo moves it to the new release BEFORE the installer runs.
+# When that installer failed, the marker still said v1 and everything else
+# read v2 out of the tree: the listing showed v2 as installed, `list --check`
+# offered v2 over v2, the state file paired v1's commit with v2's version, and
+# `kiwi uninstall` ran v2's script against v1's files.
+#
+# So: a failed install or update puts the checkout back; a run that was killed
+# between the checkout and the marker (no handler ran) is put back by the next
+# install, update or uninstall of that app; and until then a listing reads the
+# manifest out of the recorded commit, not out of the tree.
+# This is about kiwi's own record. What a half-run installer already changed
+# on the machine is the app's to deal with when its installer runs again.
+# ---------------------------------------------------------------------------
+tree_moved() { # repo_dir -> is this installed app's checkout NOT on its recorded commit?
+    local m="" h=""
+    [[ -f $1/.kiwi-installed ]] || return 1
+    read -r m < "$1/.kiwi-installed" 2>/dev/null || true
+    [[ $m =~ ^[0-9a-f]{40,64}$ ]] || return 1
+    read -r h < "$1/.git/HEAD" 2>/dev/null || return 1
+    # an installed checkout is detached; anything else, ask git
+    [[ $h == ref:* ]] && h="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
+    [[ -n $h && $h != "$m" ]]
+}
+restore_installed() { # repo_dir -> check the recorded commit out again; fails if it cannot
+    tree_moved "$1" || return 0
+    local m; read -r m < "$1/.kiwi-installed"
+    checkout_target "$1" "$m"
+}
+manifest_load_installed() { # repo_dir -> MF, of the release that is installed
+    if tree_moved "$1"; then
+        local m; read -r m < "$1/.kiwi-installed"
+        MF=()
+        manifest_parse < <(git -C "$1" show "$m:$MANIFEST" 2>/dev/null || true)
+        (( ${#MF[@]} )) && return 0      # no such commit here any more: the tree is all there is
+    fi
+    manifest_load "$1"
+}
+installed_manifest_get() { # repo_dir key default
+    if tree_moved "$1"; then
+        ( manifest_load_installed "$1"; echo "${MF[$2]:-$3}" )      # a subshell: the caller's MF stays
+        return 0
+    fi
+    manifest_get "$1" "$2" "$3"
 }
 
 manifest_name() { # repo_dir fallback
@@ -1654,8 +1720,12 @@ sync_repo() { # scope url opts -> clones + checks out the target ref, echoes rep
 
 install_one() { # scope url opts
     local scope="$1" url="$2" opts="${3:-}"
-    local action="install"
-    is_installed "$scope" "$url" && action="update"
+    local action="install" before=""
+    if is_installed "$scope" "$url"; then
+        action="update"
+        before="$(marker_sha "$(scope_dir "$scope" "$url")")"
+        restore_installed "$(scope_dir "$scope" "$url")" 2>/dev/null || true
+    fi
     local dir; dir="$(sync_repo "$scope" "$url" "$opts")" || return 1
 
     # The manifest is the authority on which scopes an app needs; this is only
@@ -1702,10 +1772,37 @@ install_one() { # scope url opts
     # gets a marker, a success line and exit 0.
     run_installer "$scope" "$dir" "$action" || {
         warn "$(app_name "$scope" "$url"): the $action step failed — not recording it as installed"
+        back_to_recorded "$dir" "$before"
         return 1
     }
-    write_marker "$dir"
+    record_installed "$dir" "$(app_name "$scope" "$url")" "$before" || return 1
     info "${c_grn}$(app_name "$scope" "$url") ${action%e}ed${c_off} (${scope}, $(manifest_get "$dir" VERSION "?"))"
+}
+
+# After a failed step on an app that was installed: the checkout goes back to
+# the release the marker records, so the listing, the state file and the
+# uninstaller are that release's again (N02). The next update moves it forward
+# and runs the installer again.
+back_to_recorded() { # repo_dir recorded_sha ("" = it was not installed: nothing to go back to)
+    [[ -n $2 ]] || return 0
+    checkout_target "$1" "$2" ||
+        warn "  and could not put $1 back on the installed release ${2:0:12}; the next update does"
+}
+
+# The marker is the record that an installer ran. A marker that could not be
+# written (a full disk, a read-only folder) used to go unnoticed: `set -e`
+# does not apply inside a function called on the left of ||, so the run
+# printed "installed" and exited 0 with no marker, or with the old one (N03).
+record_installed() { # repo_dir name recorded_sha_before
+    write_marker "$1" && return 0
+    warn "$2: its installer ran, but kiwi could not record that in $1/.kiwi-installed"
+    if [[ -n $3 ]]; then
+        warn "  the record still names the release from before; the next update runs the installer again"
+        back_to_recorded "$1" "$3"
+    else
+        warn "  so kiwi does not count it as installed; fix the cause and run the install again"
+    fi
+    return 1
 }
 
 # Root never moves an app to an OLDER release unless root's own list pins it
@@ -1975,6 +2072,8 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     # already sat on the target, so the next run saw HEAD == target and never
     # applied the update that had not actually run.
     local before; before="$(marker_sha "$dir")"
+    # a run that was killed after the checkout left the tree ahead of the record
+    restore_installed "$dir" 2>/dev/null || true
     if ! release_not_older "$dir" "$url" "$opts" "$scope"; then
         local sysflag=""; [[ $scope == system ]] && sysflag=" --system"
         warn "$name: the newest release offered is older than the installed one — not downgrading"
@@ -2000,9 +2099,10 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     fi
     run_installer "$scope" "$dir" update || {
         warn "$name: the update step failed — keeping the recorded version, will retry next run"
+        back_to_recorded "$dir" "$before"
         return 1
     }
-    write_marker "$dir"
+    record_installed "$dir" "$name" "$before" || return 1
     local ver; ver="$(manifest_get "$dir" VERSION "?")"
     info "${c_grn}$name updated${c_off} to $ver"
     # with the version, so a notification says which release it was about
@@ -2017,6 +2117,20 @@ uninstall_one() { # scope url purge
         # The clone holds the only copy of this app's uninstaller. Deleting it
         # after a failed run leaves the app's files on disk with nothing left
         # that knows how to remove them.
+        # ...and it is the uninstaller of the release that is installed, with
+        # that release's files beside it, not of one whose install failed (N02)
+        if is_installed "$scope" "$url" && ! restore_installed "$dir" 2>/dev/null; then
+            if (( FORCE )); then
+                warn "$name: the installed release $(marker_sha "$dir" | cut -c1-12) is no longer in $dir —"
+                warn "  running the uninstaller that is there (--force)"
+            else
+                warn "$name: the installed release $(marker_sha "$dir" | cut -c1-12) is no longer in $dir,"
+                warn "  so its own uninstaller cannot be run. Keeping $dir."
+                warn "  When its source is reachable again, retry; or run the uninstaller that is"
+                warn "  there and drop the clone with --force."
+                return 1
+            fi
+        fi
         if is_installed "$scope" "$url" && ! run_installer "$scope" "$dir" uninstall "$purge"; then
             if (( FORCE )); then
                 warn "$name: the uninstaller failed — dropping $dir anyway (--force)"
@@ -2187,7 +2301,6 @@ dispatch() { # verb extra_flag
     done
 
     if (( DRY_RUN )); then
-        have dry_run_plan || die "--dry-run is answered by your own kiwi, not by root's program"
         dry_run_plan "$verb"; return 0
     fi
 
@@ -2314,7 +2427,7 @@ dispatch() { # verb extra_flag
         notify "Apps updated" "$(printf '%s, ' "${UPDATED[@]}" | sed 's/, $//')"
     fi
     # what the user side knows about the system scope, after every change
-    write_state
+    write_state || rc=1
 
     (( had_user )) && sync_app_folder
     [[ $verb == update && $SIDE -ne 0 ]] && note_root_skew
@@ -2370,7 +2483,7 @@ cmd_list() {
         # read the details out of the clone the app was installed from, so the
         # version shown is the version running
         dir="$(installed_dir "$url")"
-        manifest_load "$dir"
+        manifest_load_installed "$dir"
         name="${MF[NAME]:-}"
         if [[ ! $name =~ $NAME_RE ]]; then
             [[ -n $name ]] && warn "ignoring unusable NAME '$name' in $dir/$MANIFEST"
@@ -3115,6 +3228,21 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+# --dry-run is a promise that nothing changes, so it is settled HERE, before a
+# command is routed (N01). It used to be read in one place, after the catalogs
+# had been synced and the targets collected, and most commands never got
+# there: `kiwi catalog remove --dry-run` removed the catalog, `pin` wrote the
+# pin, `config auto-deps yes` changed the setting. A command with no preview
+# now refuses the option instead of doing its work.
+if (( DRY_RUN )); then
+    case "$CMD" in
+        install|update|uninstall|self-update) ;;
+        *) die "--dry-run previews install, update, uninstall and self-update.
+'kiwi ${CMD:-help}' has no preview, so nothing was done. Run it without --dry-run to do it." ;;
+    esac
+    (( KIWI_SYSTEM )) && die "--dry-run is answered by your own kiwi, not by root's program"
+fi
+
 # `kiwi pkg-hint <need>…`: the same hints for install.sh and the apps' installers
 if [[ $CMD == pkg-hint ]]; then pkg_hint ${ARGS[@]+"${ARGS[@]}"}; exit 0; fi
 
@@ -3168,6 +3296,33 @@ if (( ! KIWI_SYSTEM )) && [[ $EUID -eq 0 ]]; then
 fi
 
 
+# What a preview may touch is a folder of its own (N01). It reads the clones
+# that exist through links, and whatever it has to fetch to answer — a catalog
+# that changed, the details of an app never looked at, a dependency — lands in
+# that folder and goes with it. The real catalogs, clones, lists and pins are
+# as they were; no lock is taken and root is not asked for anything.
+DRY_DIR=""; DRY_REAL_REPOS=""
+cleanup_tmp() {
+    [[ -n ${LSR_DIR:-} ]] && rm -rf "$LSR_DIR"
+    [[ -n $DRY_DIR ]] && rm -rf "$DRY_DIR"
+    return 0
+}
+trap cleanup_tmp EXIT
+if (( DRY_RUN )); then
+    DRY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kiwi-dry.XXXXXX")" || die "--dry-run needs a temporary folder, and mktemp could not make one"
+    mkdir -p "$DRY_DIR/repos" "$DRY_DIR/data"
+    for _d in "$USER_REPOS"/*/; do
+        if [[ -d $_d ]]; then ln -s "${_d%/}" "$DRY_DIR/repos/"; fi
+    done
+    if [[ -d $USER_DATA_DIR/catalogs ]]; then
+        cp -a "$USER_DATA_DIR/catalogs" "$DRY_DIR/data/catalogs" ||
+            die "--dry-run could not copy the catalogs to its temporary folder"
+    fi
+    # shellcheck disable=SC2034  # read by the dry-run plan, which root's program does not have
+    DRY_REAL_REPOS="$USER_REPOS"
+    USER_REPOS="$DRY_DIR/repos"; USER_DATA_DIR="$DRY_DIR/data"
+fi
+
 # whether this machine can run the GUIs: asked once, for every app this run
 # installs or updates (K1)
 case "$CMD" in install|update|self-update) GUI_STACK="$(gui_available)" ;; esac
@@ -3178,7 +3333,7 @@ case "$CMD" in
     list|check|install|update|self-update|diff|pin|info|show)
         if [[ $SIDE -eq 0 ]]; then LSR_DIR="$(mktemp -d /tmp/kiwi-lsr.XXXXXX)" || LSR_DIR=""
         else LSR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kiwi-lsr.XXXXXX")" || LSR_DIR=""; fi
-        [[ -n $LSR_DIR ]] && trap 'rm -rf "$LSR_DIR"' EXIT ;;
+        ;;
 esac
 
 # once per invocation, for the commands that resolve or list apps

@@ -32,7 +32,8 @@ jobs:
   # a `container:` job: both need root, useradd and a disposable filesystem,
   # and this is the invocation the README and the plans document.
   # Package setup retries: runners have hit both a registry timeout and a
-  # DNS failure for a distro mirror, which said nothing about kiwi.
+  # DNS failure for a distro mirror, which said nothing about kiwi. When all
+  # three tries fail, the last one's output is printed, so the log says why.
   distros:
     runs-on: ubuntu-latest
     strategy:
@@ -65,14 +66,14 @@ jobs:
       - name: repro.sh — findings stay fixed
         run: |
           docker run --rm -v "$PWD":/src:ro ${{ matrix.image }} sh -c \
-            'ok=0; for i in 1 2 3; do if { ${{ matrix.setup }}; } >/dev/null 2>&1; then ok=1; break; fi; sleep 20; done
-             [ $ok = 1 ] || { echo "package setup failed 3 times (mirror or DNS trouble on the runner)"; exit 1; }
+            'ok=0; for i in 1 2 3; do if { ${{ matrix.setup }}; } >/tmp/setup.log 2>&1; then ok=1; break; fi; sleep 20; done
+             [ $ok = 1 ] || { echo "package setup failed 3 times (mirror or DNS trouble on the runner); the last try said:"; tail -40 /tmp/setup.log; exit 1; }
              bash /src/tests/repro.sh'
       - name: smoke.sh — a real install, over the network
         run: |
           docker run --rm -v "$PWD":/src:ro ${{ matrix.image }} sh -c \
-            'ok=0; for i in 1 2 3; do if { ${{ matrix.setup }}; } >/dev/null 2>&1; then ok=1; break; fi; sleep 20; done
-             [ $ok = 1 ] || { echo "package setup failed 3 times (mirror or DNS trouble on the runner)"; exit 1; }
+            'ok=0; for i in 1 2 3; do if { ${{ matrix.setup }}; } >/tmp/setup.log 2>&1; then ok=1; break; fi; sleep 20; done
+             [ $ok = 1 ] || { echo "package setup failed 3 times (mirror or DNS trouble on the runner); the last try said:"; tail -40 /tmp/setup.log; exit 1; }
              bash /src/tests/smoke.sh'
 
   # Stock Alpine has BusyBox, which kiwi does not support (P2): it must stop at

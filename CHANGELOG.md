@@ -3,9 +3,14 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## Unreleased
+## 3.2.0 — 2026-12-18
 
-The first part of `fixplan.md`: previews and recovery.
+Fourteen faults from a review of 3.1.1, in four parts. Three things behave
+differently for scripts: `--dry-run` is refused by commands that have no
+preview, `kiwi check` exits 1 when it could not check every app, and
+`kiwi sync` exits 1 when something could not be fetched.
+
+Previews and recovery.
 
 - **`--dry-run` changes nothing, for every command.** The option was read in
   one place, late. `kiwi catalog remove --dry-run` removed the catalog, `pin`

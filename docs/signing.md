@@ -103,7 +103,14 @@ on. If you change keys, your users run `kiwi trust <app>` (and
 
    It verifies the signature against `.github/allowed_signers` before it
    pushes. The release workflow then checks the same things again on GitHub
-   and publishes the release.
+   and publishes the release. It takes the list of keys from your default
+   branch, not from the tag, and refuses a tag whose commit is not on that
+   branch: merge first, then tag the merged commit.
+
+   The workflow file comes from the tag as well, so these checks catch
+   mistakes, not a stranger with write access. To stop one, add a tag
+   ruleset on GitHub (Settings → Rules → Rulesets) that lets only admins
+   create, update or delete tags matching `v*`.
 
 4. Check any tag later with `kiwi-release check [vX.Y.Z]`.
 

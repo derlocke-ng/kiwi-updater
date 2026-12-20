@@ -3,6 +3,16 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## Unreleased
+
+- **The release workflow takes its keys from the default branch.**
+  `templates/release.yml`, which `kiwi-release init` copies into every app,
+  verified a tag against the `.github/allowed_signers` in that same tag. It
+  now reads the list from the default branch and refuses a tag whose commit
+  is not on that branch. The check that a tag's header names the tag stays.
+  [Signed releases](docs/signing.md) explains the tag ruleset that keeps
+  strangers out. Taken from kiwi-agent's copy.
+
 ## 3.2.2 — 2026-12-20
 
 Three findings from a security scan of 3.2.1.

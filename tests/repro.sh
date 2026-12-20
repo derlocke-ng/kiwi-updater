@@ -2384,11 +2384,96 @@ mkdir -p "$KIWI_PREFIX/bin"; printf "#!/bin/sh\n" > "$KIWI_PREFIX/bin/f25host"; 
 }
 
 
+t_SC1() { # what was shown is what runs: each part's own release, and --expect (scan finding 1)
+    local r=() o rc u url=https://kiwi.test/a/sc1.git v1 v2 sm=/var/lib/kiwi-updater/repos/sc1/.kiwi-installed
+    mkapp a sc1 "user system" 'echo "SCRIPT-ONE"; echo "$KIWI_SCOPE one" >> /tmp/kt-sc1-$KIWI_SCOPE.log'
+    ( cd /tmp/kt-work-a-sc1 && sed -i 's/SCRIPT-ONE/SCRIPT-TWO/; s/ one"/ two"/' install.sh )
+    release a sc1 v2.0.0
+    v1="$(git -C /tmp/kt-work-a-sc1 rev-parse 'v1.0.0^{commit}')"; v2="$(git -C /tmp/kt-work-a-sc1 rev-parse 'v2.0.0^{commit}')"
+    # your catalog pins the app to v1; root lists the source, and does not follow a catalog's pin
+    mkcat c sc1cat "$url ref=v1.0.0"
+    ku catalog add $GITROOT/c/sc1cat.git >/dev/null 2>&1
+    mkdir -p /etc/kiwi-updater; echo "$url" > /etc/kiwi-updater/apps.list
+    o="$(ku info --installer sc1 2>&1)"
+    grep -q SCRIPT-ONE <<<"$o" && grep -q SCRIPT-TWO <<<"$o" && grep -q 'as root' <<<"$o" && r+=("preview=both-scripts") || r+=("preview=one-script")
+    o="$(ku info --porcelain sc1 2>/dev/null)"
+    [[ "$(sed -n 's/^target_user=//p' <<<"$o")" == "$v1" && "$(sed -n 's/^target_system=//p' <<<"$o")" == "$v2" ]] &&
+        r+=("targets=per-part") || r+=("targets=missing")
+    # root is told the commit that was shown, and runs nothing else
+    kr install --system --expect "sc1:system=$v1" sc1 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $sm && ! -e /tmp/kt-sc1-system.log ]] && r+=("other-commit=refused") || r+=("other-commit=ran(rc$rc)")
+    kr install --system --expect "sc1:system=$v2" sc1 >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && "$(head -1 $sm 2>/dev/null)" == "$v2" ]] && r+=("shown-commit=installed") || r+=("shown-commit=rc$rc")
+    # a release that appears after the look: the update is refused, the installed one stays
+    ( cd /tmp/kt-work-a-sc1 && sed -i 's/SCRIPT-TWO/SCRIPT-THREE/' install.sh ); release a sc1 v3.0.0
+    kr update --system --expect "sc1:system=$v2" sc1 >/dev/null 2>&1
+    kr install --system --expect "sc1:system=$v2" sc1 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && "$(head -1 $sm)" == "$v2" && "$(git -C /var/lib/kiwi-updater/repos/sc1 rev-parse HEAD)" == "$v2" ]] &&
+        r+=("changed-since=refused") || r+=("changed-since=rc$rc")
+    # your own part obeys the same option
+    ku install sc1 --user --expect "sc1:user=$v2" >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $(urepo sc1)/.kiwi-installed ]] && r+=("user-part=refused") || r+=("user-part=ran")
+    # and your kiwi hands the root part's commit on to root
+    rootkiwi; : > $ESC
+    ku install sc1 --system --expect "sc1:system=$v2" >/dev/null 2>&1
+    grep -q -- "--expect sc1:system=$v2" $ESC && r+=("to-root=passed") || r+=("to-root=dropped")
+    ku install sc1 --expect nonsense >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("bad-value=refused") || r+=("bad-value=taken")
+    f() { [[ " ${r[*]} " == *" preview=both-scripts targets=per-part other-commit=refused shown-commit=installed changed-since=refused user-part=refused to-root=passed bad-value=refused "* ]]; }
+    check SC1 "${r[*]}" f
+}
+
+t_SC2() { # a signature that cannot be checked is not a signature that passed (scan finding 2)
+    local r=() rc w=/tmp/kt-sc2; rm -rf $w; mkdir -p $w
+    ( cd $w && git init -q && git commit -q --allow-empty -m x && git tag -a v1.0.0 -m v1.0.0 )
+    # the bootstrap, for kiwi-updater's own repository, on a machine without ssh-keygen
+    # shellcheck disable=SC1090,SC2030,SC2031,SC2034  # sourced from the script under test; PATH only for it
+    ( REPO=https://github.com/derlocke-ng/kiwi-updater.git
+      source <(sed -n '/^KIWI_SIGNER=/p; /^CANONICAL_REPO=/p; /^tag_names_itself() {/,/^}/p; /^verify_release() {/,/^}/p' $W/get-kiwi.sh)
+      PATH=/kt-no-such-dir verify_release $w v1.0.0 ) >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("get-kiwi=stops") || r+=("get-kiwi=goes-on")
+    # root's own check of the release it is about to install
+    # shellcheck disable=SC1090,SC2030,SC2031,SC2034
+    ( SYS_CONF=/etc/kiwi-updater; ROOT_CLONE=$w; say() { :; }
+      source <(sed -n '/^KIWI_SIGNER=/p; /^tag_names_itself() {/,/^}/p; /^root_owned_chain() {/,/^}/p; /^verify_own_release() {/,/^}/p' $W/install.sh)
+      PATH=/kt-no-such-dir verify_own_release v1.0.0 ) >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("root-install=stops") || r+=("root-install=goes-on")
+    f() { [[ " ${r[*]} " == *" get-kiwi=stops root-install=stops "* ]]; }
+    check SC2 "${r[*]}" f
+}
+
+t_SC5() { # a catalog key pinned ahead holds from the first fetch (scan finding 5)
+    local r=() rc d=/tmp/kt-sc5-signers pin
+    # the installer's pin for the Kiwi catalog comes with its enforcement mark
+    rm -rf $d; mkdir -p $d
+    # shellcheck disable=SC1090
+    pinit() { ( source <(sed -n '/^KIWI_SIGNER=/p; /^DEFAULT_CATALOG=/p; /^pin_default_catalog() {/,/^}/p' $W/install.sh); pin_default_catalog $d ); }
+    pinit; pin=$d/catalogs/kiwi-catalog
+    [[ -s $pin && -e $pin.signed ]] && r+=("fresh=enforced") || r+=("fresh=advisory")
+    rm -f $pin.signed; pinit
+    [[ -e $pin.signed ]] && r+=("older-install=enforced") || r+=("older-install=advisory")
+    printf 'catalog-kiwi-catalog namespaces="git" %s\n' "$(cut -d' ' -f1,2 $KEYB.pub)" > $pin; rm -f $pin.signed; pinit
+    [[ ! -e $pin.signed ]] && r+=("someone-elses-key=left") || r+=("someone-elses-key=MARKED")
+    # and kiwi, with such a pin: an unsigned catalog is not followed, not even the first time
+    mkapp a sc5app user; mkcat c sc5cat $GITROOT/a/sc5app.git
+    local sd=$TH/.config/kiwi-updater/signers/catalogs; mkdir -p $sd
+    printf 'catalog-sc5cat namespaces="git" %s\n' "$(cut -d' ' -f1,2 $KEYA.pub)" > $sd/sc5cat; : > $sd/sc5cat.signed
+    chown -R $T $TH/.config
+    ku catalog add $GITROOT/c/sc5cat.git >/dev/null 2>&1; rc=$?
+    ku list >/dev/null 2>&1
+    [[ $rc -ne 0 && -z "$(ku list --no-sync --porcelain 2>/dev/null | awk -F'\t' '$1=="sc5app"')" ]] &&
+        r+=("unsigned-first-fetch=refused") || r+=("unsigned-first-fetch=followed")
+    f() { [[ " ${r[*]} " == *" fresh=enforced older-install=enforced someone-elses-key=left unsigned-first-fetch=refused "* ]]; }
+    check SC5 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
-         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25; do run $t; done
+         N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
+         SC1 SC2 SC5; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

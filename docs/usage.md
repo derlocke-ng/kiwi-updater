@@ -22,7 +22,7 @@ Installing an app runs that app's `install.sh`. These commands show what will
 happen first:
 
 ```bash
-kiwi info --installer <app>    # print the script an install would run
+kiwi info --installer <app>    # print the script an install would run, per part if they differ
 kiwi diff <app>                # what an update changes, including the script
 kiwi install <app> --dry-run   # scope, source, version and script — and do nothing
 ```
@@ -265,4 +265,10 @@ kiwi also reads these environment variables. Root ignores all of them except
   Status is one of `installed`, `update-available`, `partial`,
   `not-installed`, `unreachable`.
 - `kiwi info --porcelain <app>` and `kiwi catalog list --porcelain` print
-  `key=value` lines and tab-separated lines.
+  `key=value` lines and tab-separated lines. `target_user=` and
+  `target_system=` are the commits the two parts would be installed at,
+  `target_ref_user=` and `target_ref_system=` their releases; a part the app
+  does not have is empty.
+- `--expect <app>:<user|system>=<commit>`, with `install` and `update`, runs
+  that part's installer only if the release to install is that commit.
+  Otherwise nothing runs and the command fails. It can be given several times.

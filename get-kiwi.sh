@@ -48,9 +48,13 @@ verify_release() { # dir tag
         echo ":: $REPO is not kiwi-updater's own repo — its signature is not checked"
         return 0
     fi
+    # A check that cannot be made is not a check that passed: without
+    # ssh-keygen this went on and installed the release unchecked.
     if ! command -v ssh-keygen >/dev/null 2>&1; then
-        echo ":: note: no ssh-keygen, so the release signature is not checked here"
-        return 0
+        echo "error: ssh-keygen is not installed, so the release's signature cannot be checked — not installing." >&2
+        echo "  It is part of OpenSSH's client tools: install openssh-clients (Fedora, openSUSE)," >&2
+        echo "  openssh-client (Debian, Ubuntu), openssh (Arch) or openssh-keygen (Alpine), then run this again." >&2
+        return 1
     fi
     if ! tag_names_itself "$1" "$2"; then
         echo "error: $2 is the tag of another release, published under a new name — refusing to install it" >&2
@@ -111,6 +115,11 @@ main() {
         echo ":: checking out release $tag"
         git -C "$DIR" -c advice.detachedHead=false checkout --quiet --force "$tag"
         verify_release "$DIR" "$tag" || exit 1
+    elif [[ $REPO == "$CANONICAL_REPO" ]]; then
+        # kiwi-updater's own repository always has signed releases: none here
+        # means this is not what it claims to be, or the tags did not arrive
+        echo "error: no release tag found in $REPO — there is nothing signed to install" >&2
+        exit 1
     fi
 
     # The recommended install is the default here, so the one line people copy

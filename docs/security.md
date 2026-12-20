@@ -134,7 +134,10 @@ key, before they install anything. Then root pins that key, and the
 installer pins it for your user part too.
 
 Checking signatures needs `ssh-keygen`; `kiwi doctor` tells you when it is
-missing. How app authors sign their releases is in
+missing. `get-kiwi.sh` and the root setup stop when it is missing: a
+signature that cannot be checked does not count as checked. The key for the
+Kiwi catalog is enforced from the first fetch of a new installation. How app
+authors sign their releases is in
 [Signed releases](signing.md).
 
 What a signature does **not** do: it proves a release was made by someone
@@ -147,6 +150,25 @@ kiwi info --installer <app>
 kiwi diff <app>
 kiwi pin <app> <tag>
 ```
+
+`kiwi info --installer` prints the script of the release that would be
+installed, read from that release's commit. When the user part and the root
+part of an app would be installed at different releases, it prints both
+scripts and says which one runs as root. That happens when a catalog pins an
+app to a release: root does not follow a catalog's pin.
+
+What you looked at is what runs, if you say so: `--expect` names the commit
+you were shown, and kiwi runs the installer only if the release it checks out
+is that commit. Root makes the same comparison for its part.
+
+```bash
+kiwi info --porcelain <app>          # target_user=, target_system=: the commits
+kiwi install <app> --expect <app>:system=<commit>
+```
+
+Kiwi Apps does this for every install that needs root: the dialog names the
+release and its commit, and the install carries that commit. If a new release
+appears between the dialog and the install, nothing runs and kiwi says so.
 
 ## The passwordless helper
 

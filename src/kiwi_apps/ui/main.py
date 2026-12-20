@@ -639,6 +639,28 @@ def run_listing(kiwi, flag, run=subprocess.run):
     return p.stdout or "", None
 
 
+def root_plan(info_porcelain):
+    """From `kiwi info --porcelain`: (apps that also install as root,
+    {scope: (commit, release)} of what each part would be installed at)."""
+    also, target, ref = [], {}, {}
+    for line in info_porcelain.splitlines():
+        k, _, v = line.partition("=")
+        if k == "depends_installs_system":
+            also = v.split()
+        elif k in ("target_user", "target_system") and re.fullmatch(r"[0-9a-f]{40,64}", v):
+            target[k[7:]] = v
+        elif k in ("target_ref_user", "target_ref_system"):
+            ref[k[11:]] = v
+    return also, {sc: (sha, ref.get(sc, "")) for sc, sha in target.items()}
+
+
+def expect_args(shown):
+    """{app: {scope: (commit, release)}} -> the values of kiwi's --expect."""
+    return ["%s:%s=%s" % (name, sc, rel[0])
+            for name, scopes in sorted(shown.items()) for sc, rel in sorted(scopes.items())
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)]
+
+
 def hero_idle_text(unreachable, checking=False):
     """What the banner says when no update is known. "Up to date" is a claim
     about every app, so not while the remotes are still being asked, and not
@@ -2212,7 +2234,7 @@ class Window(Adw.ApplicationWindow):
                 for a in root_apps]
 
         def worker():
-            also = {}
+            also, shown = {}, {}
             for name, *_ in apps:
                 try:
                     out = subprocess.run([self.kiwi, "info", "--porcelain", "--", name],
@@ -2220,20 +2242,29 @@ class Window(Adw.ApplicationWindow):
                                          stdin=subprocess.DEVNULL, timeout=120).stdout
                 except Exception:  # noqa: BLE001
                     out = ""
-                for line in out.splitlines():
-                    if line.startswith("depends_installs_system="):
-                        also[name] = line.split("=", 1)[1].split()
-            GLib.idle_add(self._show_confirm_root, verb, names, apps, also)
+                also[name], shown[name] = root_plan(out)
+                if not also[name]:
+                    del also[name]
+            GLib.idle_add(self._show_confirm_root, verb, names, apps, also, shown)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _show_confirm_root(self, verb, names, apps, also):
+    def _show_confirm_root(self, verb, names, apps, also, shown=None):
+        # shown: what this dialog names as the release root will run, per app.
+        # The same commits go to kiwi with --expect, and root refuses to run
+        # anything else (scan finding 1): the question "install this with
+        # root access?" is then about one release, not about a name.
+        shown = shown or {}
+        expect = expect_args(shown)
         parts, unknown = [], []
         for name, url, origin, known, reason in apps:
             t = "<b>%s</b>\n%s\n<small>from %s%s</small>" % (
                 esc(name),
                 esc(reason or "installs files and services outside your home directory"),
                 esc(url), (" (%s)" % esc(origin)) if origin else "")
+            rel = shown.get(name, {}).get("system")
+            if rel:
+                t += "\n<small>as root: release %s (%s)</small>" % (esc(rel[1] or "?"), esc(rel[0][:12]))
             if also.get(name):
                 t += "\n<small>also installs as root: %s</small>" % esc(", ".join(also[name]))
             if known == "0":
@@ -2262,9 +2293,9 @@ class Window(Adw.ApplicationWindow):
 
         def on_response(_d, r):
             if r == "register":
-                self._register_then(unknown, verb, names)
+                self._register_then(unknown, verb, names, expect)
             elif r == "install":
-                self.run_action(verb, names, confirmed=True)
+                self.run_action(verb, names, confirmed=True, expect=expect)
         dlg.connect("response", on_response)
         if not self.busy:
             n = self.store.get_n_items()
@@ -2272,7 +2303,7 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
         return False
 
-    def _register_then(self, urls, verb, names):
+    def _register_then(self, urls, verb, names, expect=()):
         """Register each source for root, then run the action — only when
         every registration went through. Both used to be queued at once, so
         a cancelled password prompt still left the install in the queue, and
@@ -2287,7 +2318,7 @@ class Window(Adw.ApplicationWindow):
             if state["left"]:
                 return
             if state["ok"]:
-                self.run_action(verb, names, confirmed=True)
+                self.run_action(verb, names, confirmed=True, expect=expect)
             else:
                 self.toast("Not registered for root, so %s was not %sed"
                            % (", ".join(names), verb.rstrip("e")))
@@ -2321,7 +2352,7 @@ class Window(Adw.ApplicationWindow):
                                         purge=purge.get_active()))
         dlg.present(self)
 
-    def run_action(self, verb, names, confirmed=False, purge=False):
+    def run_action(self, verb, names, confirmed=False, purge=False, expect=()):
         if not names:
             return
         if verb == "uninstall" and not confirmed:
@@ -2335,7 +2366,8 @@ class Window(Adw.ApplicationWindow):
                 self._confirm_root(verb, names, root_apps)
                 return
         self._mark_queued(names)     # _next_job relabels them "Running…" if they start now
-        self._enqueue(dict(kind="action", verb=verb, names=list(names), purge=purge),
+        self._enqueue(dict(kind="action", verb=verb, names=list(names), purge=purge,
+                           expect=list(expect)),
                       "%s %s" % (verb, ", ".join(names)))
 
     def run_catalog(self, args, dialog):
@@ -2370,17 +2402,21 @@ class Window(Adw.ApplicationWindow):
         job = self.queue.pop(0)
         if job["kind"] == "action":
             verb, purge, names = job["verb"], job["purge"], list(job["names"])
+            expect = list(job.get("expect", ()))
             # Fold the queued jobs of the same kind into one call: one lock,
             # one root confirmation already given, and one password prompt —
             # dispatch hands every system half to a single as_root.
             while (self.queue and self.queue[0]["kind"] == "action"
                    and self.queue[0]["verb"] == verb and self.queue[0]["purge"] == purge):
-                names += [n for n in self.queue.pop(0)["names"] if n not in names]
+                nxt = self.queue.pop(0)
+                names += [n for n in nxt["names"] if n not in names]
+                expect += [e for e in nxt.get("expect", ()) if e not in expect]
             self._active_names = names
             self._mark_queued(names, "Running…")
             # "--": a name is data from a catalog and must never read as an option.
             # A repo called --all.git used to make Install run `kiwi install --all`.
-            argv = [self.kiwi, verb] + (["--purge"] if purge else []) + ["--"] + names
+            argv = ([self.kiwi, verb] + (["--purge"] if purge else [])
+                    + [x for e in expect for x in ("--expect", e)] + ["--"] + names)
             label = "%s %s…" % (verb.capitalize(), ", ".join(names))
             after = (lambda rc, v=verb: self.toast(
                 "%s finished" % v.capitalize() if rc == 0

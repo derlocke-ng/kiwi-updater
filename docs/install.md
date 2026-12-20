@@ -38,6 +38,12 @@ why. When a tool is missing, kiwi names the package for your distribution.
 curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash
 ```
 
+These lines download `get-kiwi.sh` from the `main` branch and run it. The
+script then installs the latest release and refuses it unless it is signed by
+kiwi-updater's release key, but nothing checks the script itself: you trust
+GitHub and the `main` branch at that moment. To check first, use
+[Install from a checked release](#install-from-a-checked-release).
+
 **Minimal.** Only your home directory (`~/.local`). No root and no password,
 ever:
 
@@ -129,10 +135,55 @@ Some apps have a root part, for example kiwi-killswitch (a firewall daemon
 plus a desktop app). On a minimal install, `kiwi install kiwi-killswitch` sets
 up the root part of kiwi first, with one password prompt.
 
+## Install from a checked release
+
+This route runs nothing before you have checked a signature. It needs `git`
+and `ssh-keygen`.
+
+```bash
+git clone https://github.com/derlocke-ng/kiwi-updater.git
+```
+
+```bash
+cd kiwi-updater
+```
+
+Check out the release you want, for example the latest one:
+
+```bash
+git checkout v3.2.2
+```
+
+Let git check the tag's signature against the key in the repository:
+
+```bash
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v3.2.2
+```
+
+git answers with the key that signed the tag. For a release of kiwi-updater
+it has to be this one:
+
+```
+Good "git" signature for derlocke-ng with ED25519 key SHA256:P0t8dY6NvQK097aDkh7jpZEJO7dqmx+vDnfwtNcdDTs
+```
+
+The key file and this page come from the same repository. The check is
+independent only if you compare the fingerprint with one you got another way,
+for example from an earlier installation (`kiwi info kiwi-updater` prints the
+key its release is signed with).
+
+Then run the script of that release. It takes the same options as above:
+
+```bash
+bash get-kiwi.sh
+```
+
 ## Packages per distribution
 
 kiwi needs bash, git, GNU coreutils, util-linux (for `flock`), findutils and
-awk. To check the signatures of root apps it needs `ssh-keygen`. For
+awk. To check signatures it needs `ssh-keygen`: `get-kiwi.sh` and the root
+setup stop without it, because they refuse to install a release of kiwi they
+cannot check. For
 passwordless updates of root apps it needs `pkexec`. Kiwi Apps, the desktop
 app, needs GTK 4 and libadwaita for Python. Most desktops have almost all of
 this already.

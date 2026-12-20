@@ -3,6 +3,35 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.2.2 — unreleased
+
+Three findings from a security scan of 3.2.1.
+
+- **What Kiwi Apps shows before a root install is what root runs.** The
+  dialog was about an app's name; the release was resolved again afterwards,
+  twice. A release published in between, or a catalog that pins a release
+  (root does not follow a catalog's pin), and root ran another script than
+  the one shown. `kiwi info --installer` now prints the script of the release
+  each part would be installed at, both when they differ.
+  `kiwi info --porcelain` adds `target_user=`, `target_system=`,
+  `target_ref_user=` and `target_ref_system=`. The new option
+  `--expect <app>:<user|system>=<commit>` for `install` and `update` runs the
+  installer only at that commit. Kiwi Apps names the release in the dialog and
+  passes its commit; root compares it with what it checked out. A root part
+  older than 3.2.2 cannot compare, and kiwi says so.
+- **No install without the signature check.** Without `ssh-keygen`,
+  `get-kiwi.sh` and the root setup printed a note and installed the release
+  unchecked. They stop now and name the package. `get-kiwi.sh` also stops
+  when kiwi-updater's repository shows no release tag.
+- **The Kiwi catalog's key holds from the first fetch.** The installer pinned
+  the key, but kiwi enforced it only after it had seen one signed commit.
+  The catalog has been signed since 8 December 2026, so the installer now
+  switches the enforcement on at once, also on an existing installation whose
+  pin is still the one the installer wrote.
+- **Docs: an install route that checks a release before anything runs**
+  ([Install from a checked release](docs/install.md#install-from-a-checked-release)),
+  and a plain statement of what the `curl … | bash` line trusts.
+
 ## 3.2.1 — 2026-12-18
 
 Three faults from an outside review of 3.2.0. All three could leave kiwi's

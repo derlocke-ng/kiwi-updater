@@ -15,7 +15,7 @@ Win = next(c for c in vars(main).values()
 
 class Fake:
     def __init__(self):
-        self.jobs, self.actions, self.toasts = [], [], []
+        self.jobs, self.actions, self.toasts, self.expects = [], [], [], []
 
     def _enqueue(self, job, what):
         self.jobs.append(job)
@@ -23,8 +23,9 @@ class Fake:
     def _after_cli(self, rc):
         pass
 
-    def run_action(self, verb, names, confirmed=False):
+    def run_action(self, verb, names, confirmed=False, expect=()):
         self.actions.append((verb, tuple(names), confirmed))
+        self.expects.append(list(expect))
 
     def toast(self, text):
         self.toasts.append(text)
@@ -76,6 +77,22 @@ check("listing: exit 0 gives its output and no error",
       main.run_listing("kiwi", "--check", run=lambda *a, **k: P(0, "row\n")) == ("row\n", None))
 out, err = main.run_listing("kiwi", "--check", run=lambda *a, **k: P(1, "half a row", "warning: x\nerror: no lists"))
 check("listing: a non-zero exit is an error, and its output is not used", out == "" and err == "error: no lists")
+# what the root dialog shows is what the install carries (scan finding 1)
+A, B = "a" * 40, "b" * 40
+also, shown = main.root_plan(
+    "name=app\ndepends_installs_system=dep1 dep2\ntarget_user=%s\ntarget_ref_user=v1.0.0\n"
+    "target_system=%s\ntarget_ref_system=v2.0.0\n" % (A, B))
+check("root dialog: each part's commit and release are read",
+      also == ["dep1", "dep2"] and shown == {"user": (A, "v1.0.0"), "system": (B, "v2.0.0")})
+check("root dialog: no target, or one that is no commit, is not passed on",
+      main.root_plan("target_system=\ntarget_user=--all\n") == ([], {}))
+check("root dialog: the commits become --expect values",
+      main.expect_args({"app": shown}) == ["app:system=" + B, "app:user=" + A])
+w = Fake()
+Win._register_then(w, ["https://a.test/x.git"], "install", ["app"], ["app:system=" + B])
+w.jobs[0]["after"](0)
+check("registered: the install carries the commit that was shown", w.expects == [["app:system=" + B]])
+
 out, err = main.run_listing("kiwi", "--check", run=boom)
 check("listing: a timeout is an error", out == "" and bool(err))
 

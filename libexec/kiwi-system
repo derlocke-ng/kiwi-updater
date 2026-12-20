@@ -12,7 +12,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.2.1
+KIWI_VERSION=3.2.2
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -2004,6 +2004,7 @@ install_one() { # scope url opts
     # set -e does not apply inside a function called on the left of ||, which is
     # exactly how dispatch calls this one. Check the step, or a failed installer
     # gets a marker, a success line and exit 0.
+    if not_as_shown "$scope" "$url" "$want"; then back_to_recorded "$dir" "$before"; return 1; fi
     RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" "$action" || {
         warn "$(app_name "$scope" "$url"): the $action step failed — not recording it as installed"
@@ -2344,6 +2345,7 @@ update_one() { # scope url opts   (appends to global UPDATED array)
         log "$name is up to date"
         return 0
     fi
+    if not_as_shown "$scope" "$url" "$want"; then back_to_recorded "$dir" "$before"; return 1; fi
     RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" update || {
         warn "$name: the update step failed — keeping the recorded version, will retry next run"
@@ -2623,6 +2625,20 @@ dispatch() { # verb extra_flag
     (( FORCE )) && extra+=(--force)
     [[ $GUI_CHOICE == 0 ]] && extra+=(--cli-only)
     [[ $GUI_CHOICE == 1 ]] && extra+=(--gui)
+    # the commits that were shown for the root parts go to root, which checks
+    # them against what it checks out itself
+    if [[ $SIDE -ne 0 && ${#sys_names[@]} -gt 0 && ${#EXPECT[@]} -gt 0 ]]; then
+        local ek rv; rv="$(root_version || true)"
+        for ek in "${!EXPECT[@]}"; do
+            [[ $ek == *:system ]] || continue
+            if [[ -n $rv ]] && ver_lt "$rv" 3.2.2; then
+                warn "root's part of kiwi is $rv and cannot check the release against the one shown."
+                warn "  update it first for that check: kiwi update kiwi-updater"
+                break
+            fi
+            extra+=(--expect "$ek=${EXPECT[$ek]}")
+        done
+    fi
 
     # The wrapper carries names and nothing else — that is what makes it safe
     # to run without a password. So it cannot carry --force or a GUI choice,
@@ -3531,6 +3547,30 @@ PURGE=0
 PORCELAIN=0
 DRY_RUN=0
 GUI_CHOICE=""      # ""=auto/keep, 0=cli-only, 1=with-gui (install/update)
+# What was shown is what runs (scan finding 1). Kiwi Apps shows an installer
+# and asks "install with root access?" in one process; the install is another
+# process, and for the root part a third, each resolving the app again. A new
+# release in between, or root's list pinning another one, and the script that
+# ran was not the one that was read. --expect names the commit that was shown,
+# per app and scope; the process that runs the installer compares it with the
+# commit it checked out, and stops when they differ.
+declare -A EXPECT=()
+expected_commit() { # scope url -> the commit the caller named for it, if any
+    local k
+    for k in "$(app_name "$1" "$2"):$1" "$(dir_name "$2"):$1"; do
+        [[ -n ${EXPECT[$k]:-} ]] && { printf '%s' "${EXPECT[$k]}"; return 0; }
+    done
+    return 0
+}
+not_as_shown() { # scope url checked_out_commit -> true (and says so) when another commit was expected
+    local exp; exp="$(expected_commit "$1" "$2")"
+    [[ -n $exp && $exp != "$3" ]] || return 1
+    warn "$(app_name "$1" "$2") ($1): the release is not the one that was shown."
+    warn "  shown:    ${exp:0:12}"
+    warn "  now:      ${3:0:12}"
+    warn "  Nothing was run. Look at it again (kiwi info --installer $(dir_name "$2")), then repeat."
+    return 0
+}
 FROM_URLS=()       # install --from <url>: from kiwi <= 2.3; since 2.4 only checked, never recorded
 DEP_APPS=(); DEP_ELSEWHERE=(); DEPS_MISSING=(); DEP_UNREACHABLE=()   # plan_deps results
 ARGS=()
@@ -3562,6 +3602,10 @@ while [[ $# -gt 0 ]]; do
         --gui|--with-gui)    GUI_CHOICE=1 ;;
         --version)  [[ -z $CMD ]] || die "unknown option: $1"; CMD=version ;;
         --from)     [[ -n ${2:-} ]] || die "--from needs a git url"; FROM_URLS+=("$2"); shift ;;
+        # install or update <app> only if this scope's release is that commit
+        --expect)   [[ ${2:-} =~ ^([A-Za-z0-9][A-Za-z0-9._-]*):(user|system)=([0-9a-f]{40,64})$ ]] ||
+                        die "--expect takes <app>:<user|system>=<commit>, as 'kiwi info --porcelain' prints it (target_user=, target_system=)"
+                    EXPECT["${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}"; shift ;;
         -h|--help)  [[ -z $CMD ]] || die "unknown option: $1"; CMD=help ;;
         # read by a subcommand rather than here
         --all|--check|--no-sync|--installer) ARGS+=("$1") ;;

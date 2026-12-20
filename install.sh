@@ -257,9 +257,13 @@ verify_own_release() { # tag
             return 0
         fi
     fi
+    # A check that cannot be made is not a check that passed (scan finding 2):
+    # without ssh-keygen this went on and installed the release as root.
     if ! command -v ssh-keygen >/dev/null 2>&1; then
-        say "note: no ssh-keygen — the release signature cannot be checked here"
-        return 0
+        echo "error: ssh-keygen is not installed, so the release's signature cannot be checked — not installing it as root." >&2
+        echo "  It is part of OpenSSH's client tools: install openssh-clients (Fedora, openSUSE)," >&2
+        echo "  openssh-client (Debian, Ubuntu), openssh (Arch) or openssh-keygen (Alpine), then run this again." >&2
+        exit 1
     fi
     [[ -n $tag ]] || { echo "error: $ROOT_CLONE has no release tag to verify — refusing" >&2; exit 1; }
     tag_names_itself "$ROOT_CLONE" "$tag" ||
@@ -407,10 +411,21 @@ system_uninstall() {
 # pin it here rather than at the first signed commit kiwi happens to see.
 pin_default_catalog() { # signers dir
     local f; f="$1/catalogs/$(basename "${DEFAULT_CATALOG%.git}")"
-    [[ -s $f ]] && return 0
-    mkdir -p "$1/catalogs"; chmod 755 "$1" "$1/catalogs"
-    awk '{ $1 = "catalog-kiwi-catalog"; print }' <<<"$KIWI_SIGNER" > "$f"
-    chmod 644 "$f"
+    if [[ ! -s $f ]]; then
+        mkdir -p "$1/catalogs"; chmod 755 "$1" "$1/catalogs"
+        awk '{ $1 = "catalog-kiwi-catalog"; print }' <<<"$KIWI_SIGNER" > "$f"
+        chmod 644 "$f"
+    fi
+    # The key holds from the first fetch (scan finding 5). kiwi enforces a
+    # catalog's key once <pin>.signed is there, and wrote that file when it
+    # first saw a commit signed by the key: the key was pinned here before
+    # the Kiwi catalog had one. It has been signed since 8 December 2026, so
+    # a fresh install no longer starts with a window in which an unsigned
+    # catalog commit is followed. Only for the key this script pinned: a key
+    # somebody else put there keeps its own state.
+    if [[ ! -e $f.signed ]] && grep -qF -- "${KIWI_SIGNER##* }" "$f" 2>/dev/null; then
+        : > "$f.signed"; chmod 644 "$f.signed"
+    fi
 }
 
 user_install() {

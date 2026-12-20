@@ -34,6 +34,10 @@ your home directory only — no root, no password, ever — add `-s -- --minimal
 curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --minimal
 ```
 
+The line above runs the script as it is on the `main` branch at that moment.
+To check a release's signature yourself before anything runs, see
+[Install from a checked release](docs/install.md#install-from-a-checked-release).
+
 | Tested on every push | |
 |---|---|
 | Fedora Silverblue, Bluefin, Fedora, Debian 13, Ubuntu 24.04, Arch, openSUSE Tumbleweed | everything |

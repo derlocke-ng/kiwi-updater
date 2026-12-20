@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.2.2 — unreleased
+## 3.2.2 — 2026-12-20
 
 Three findings from a security scan of 3.2.1.
 

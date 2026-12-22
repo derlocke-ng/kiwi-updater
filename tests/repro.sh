@@ -59,7 +59,8 @@ rm -rf $W && mkdir -p $W $STUBS && cp -r "$SRC"/. $W/ && rm -rf $W/.git && chmod
 stub_systemctl() { printf '#!/bin/sh\nexit %s\n' "${1:-0}" > $STUBS/systemctl; chmod +x $STUBS/systemctl; }
 stub_systemctl 0
 # pkexec/sudo stub: records what would have been run as root, runs nothing
-printf '#!/bin/sh\necho "$*" >> %s\nexit 126\n' "$ESC" > $STUBS/pkexec
+# ("sudo -n true" only asks whether a password would be needed: nothing runs)
+printf '#!/bin/sh\n[ "$*" = "-n true" ] && exit 1\necho "$*" >> %s\nexit 126\n' "$ESC" > $STUBS/pkexec
 cp $STUBS/pkexec $STUBS/sudo; chmod +x $STUBS/pkexec $STUBS/sudo
 
 ku() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin KIWI_LOCK_WAIT=3 ${KENV:-} bash $K "$@" </dev/null; }
@@ -2797,12 +2798,44 @@ t_SR5() { # the same review's smaller faults: catalogs twice, control characters
 }
 
 
+t_KA1() { # what Kiwi Apps shows: titles, add-ons with their app, and what was done (redesign)
+    local r=() o f=$TH/.local/share/kiwi-updater/activity
+    mkapp a ka1 user; mkapp a ka1mod user; mkapp a ka1bad user
+    ( cd /tmp/kt-work-a-ka1 && echo 'TITLE=Kiwi Ka' >> kiwi.manifest ); release a ka1 v1.0.1
+    ( cd /tmp/kt-work-a-ka1mod && sed -i 's/^COMPONENTS=.*/COMPONENTS=module/' kiwi.manifest && echo 'DEPENDS=ka1 podman' >> kiwi.manifest ); release a ka1mod v1.0.1
+    for o in ka1 ka1mod ka1bad; do ku add $GITROOT/a/$o.git >/dev/null 2>&1; done
+    o="$(ku list --porcelain 2>/dev/null)"
+    [[ "$(awk -F'\t' '$1=="ka1"{print $18 "|" $19}' <<<"$o")" == "Kiwi Ka|" && "$(awk -F'\t' '$1=="ka1mod"{print $18 "|" $19}' <<<"$o")" == "|ka1" ]] &&
+        r+=("title,host") || r+=("NO-title")
+    ku install ka1 ka1bad >/dev/null 2>&1; release a ka1 v1.1.0
+    ( cd /tmp/kt-work-a-ka1bad && echo 'exit 1' >> install.sh ); release a ka1bad v1.1.0
+    KENV=KIWI_UNATTENDED=1 ku update >/dev/null 2>&1; ku update >/dev/null 2>&1; ku uninstall ka1 >/dev/null 2>&1; ku uninstall --dry-run ka1bad >/dev/null 2>&1
+    o="$(cut -f2-6 "$f" 2>/dev/null | tr '\t\n' ' ,')"
+    [[ $o == "install ka1 ok 1.0.1 you,install ka1bad ok 1.0.0 you,update ka1 ok 1.1.0 timer,update ka1bad failed 1.0.0 timer,update ka1bad failed 1.0.0 you,uninstall ka1 ok 1.1.0 you," ]] &&
+        r+=("activity") || r+=("activity=$o")
+    grep -q 'update step failed' <<<"$(awk -F'\t' '$4=="failed"{print $7}' "$f")" && r+=("reason") || r+=("no-reason")
+    f() { [[ "${r[*]}" == "title,host activity reason" ]]; }
+    check KA1 "${r[*]}" f
+}
+
+t_KA2() { # root without a terminal and without a desktop: sudo that needs no password, else a word about it
+    local r=() o; mkapp a ka2 system; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/ka2.git > /etc/kiwi-updater/apps.list; rootkiwi
+    cp $STUBS/sudo /tmp/kt-sudo; printf '#!/bin/sh\n[ "$1" = -n ] || exit 1; shift; [ "$1" = true ] && exit 0; echo "sudo $*" >> %s\n' "$ESC" > $STUBS/sudo
+    : > $ESC; ku install ka2 >/dev/null 2>&1; grep -q '^sudo .*install --system ka2' $ESC && r+=("sudo-n=used") || r+=("sudo-n=not-used")
+    KENV=WAYLAND_DISPLAY=wayland-0; : > $ESC; ku install ka2 >/dev/null 2>&1; grep -q '^sudo ' $ESC && r+=("desktop=sudo") || r+=("desktop=dialog"); KENV=
+    printf '#!/bin/sh\nexit 1\n' > $STUBS/sudo; o="$(ku install ka2 2>&1)"; grep -q 'ssh -t' <<<"$o" && r+=("nobody-to-ask=said") || r+=("nobody-to-ask=silent")
+    cp /tmp/kt-sudo $STUBS/sudo
+    f() { [[ "${r[*]}" == "sudo-n=used desktop=dialog nobody-to-ask=said" ]]; }
+    check KA2 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 SR1 SR2 SR3 SR4 SR5; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 SR1 SR2 SR3 SR4 SR5 KA1 KA2; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

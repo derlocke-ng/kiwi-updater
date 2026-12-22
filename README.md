@@ -15,7 +15,7 @@ background — itself included. No accounts, no store, no vendor.
   are installed by a root-owned copy of kiwi, only from sources root lists,
   and updated without a password only to releases signed by a key root pinned
 
-![Kiwi Apps: fourteen Kiwi Network apps as cards, all up to date](docs/images/kiwi-apps.png)
+![Kiwi Apps with Kiwi Proxy open: the list of apps on the left, its providers on the right](docs/images/kiwi-apps.png)
 
 > [!NOTE]
 > Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release.

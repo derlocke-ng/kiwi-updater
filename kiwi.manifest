@@ -1,14 +1,15 @@
 # kiwi.manifest — app metadata for the kiwi updater (this file *is* the convention)
 NAME=kiwi-updater
+TITLE=Kiwi Apps
 DESCRIPTION=Install and update open-source apps from git catalogs (CLI + GTK4 GUI)
-VERSION=3.3.0
+VERSION=3.4.0
 COMPONENTS=cli gui
 CATEGORY=System
 # from kiwi-icons (svg/classic/kiwi-updater.svg); install.sh installs the same
 # file as the desktop icon under the app id
 ICON=data/icons/eu.kiwinetwork.KiwiUpdater.svg
 TAGS=kiwi-apps updater installer catalog apps store
-SCREENSHOTS=docs/images/kiwi-apps.png docs/images/kiwi-apps-details.png docs/images/kiwi-apps-preferences.png docs/images/kiwi-apps-catalogs.png
+SCREENSHOTS=docs/images/kiwi-apps.png docs/images/kiwi-apps-question.png docs/images/kiwi-apps-details.png docs/images/kiwi-apps-updates.png docs/images/kiwi-apps-sources.png
 SCOPES=user
 HOMEPAGE=https://github.com/derlocke-ng/kiwi-updater
 LICENSE=GPL-3.0-or-later

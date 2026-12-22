@@ -79,6 +79,9 @@ check("search: every app is found by its title, its command name and without wor
           for t, a in apps.items()))
 check("search: a title finds one app, not its relatives",
       [t for t, a in apps.items() if a.matches("Kiwi Fox")] == ["Kiwi Fox"])
+check("search: three letters are the start of a word, more may be inside one",
+      not app("gnome-monitor", desc="a directory").matches("tor") and app("kiwi-plugin-tor").matches("tor")
+      and app("gnome-monitor").matches("onitor") and app("x", desc="Use Tor").matches("to"))
 a = app("tool", "vpn dns", "Bloqué les fuites réseau", "Security ", "git@github.com:Some-One/tool.git")
 check("search: words in any order, accents, category and publisher",
       all(a.matches(t) for t in ("dns bloque", "réseau", "security", "some-one", "", "  "))
@@ -89,45 +92,46 @@ check("category: case and spaces do not make another one",
       {app("x", cat=c).category for c in ("Security", "security ", " SECURITY")} == {"security"})
 
 
-# ---- "Update All" is what the filters show ----
+# ---- "Update All" is what is ticked ----
 class Btn:
     def set_label(self, t): self.label = t
-    def set_visible(self, v): self.visible = v
-
-
-class Txt:
-    def __init__(self, t=""): self.t = t
-    def get_text(self): return self.t
-
-
-class Sel:
-    def get_selected(self): return 0
+    def set_sensitive(self, v): self.on = v
 
 
 class Upd:
-    _on_update_all, _updates, _match, _update_buttons = (
-        vars(Win)[n] for n in ("_on_update_all", "_updates", "_match", "_update_buttons"))
+    _on_update_all, _updates, _update_buttons = (vars(Win)[n] for n in ("_on_update_all", "_updates", "_update_buttons"))
 
-    def __init__(self, term="", category=""):
-        self.search, self.f_status, self.category, self.done = Txt(term), Sel(), category, None
-        self.btn_updateall, self.hero_btn = Btn(), Btn()
+    def __init__(self, *skipped):
+        self._skipped, self.btn_updateall, self.busy, self.done = set(skipped), Btn(), False, None
 
     def _all(self):
-        return [app("alpha", cat="Files", status="update-available"), app("alphorn", cat="files", status="installed"),
-                app("beta", cat="System", status="update-available")]
+        return [app("alpha", status="update-available"), app("alphorn", status="installed"),
+                app("beta", status="update-available")]
 
     def run_action(self, verb, names): self.done = (verb, names)
 
 
 u = Upd(); u._on_update_all(); u._update_buttons()
-check("update all: no filter, every update", u.done == ("update", ["alpha", "beta"]) and u.hero_btn.label == "Update All")
-u = Upd(term="alph"); u._on_update_all(); u._update_buttons()
-check("update all: with a search, only what is shown, and the button says so",
-      u.done == ("update", ["alpha"]) and u.btn_updateall.label == "Update 1 Shown")
-u = Upd(category="files"); u._on_update_all()
-check("update all: with a category, only that category", u.done == ("update", ["alpha"]))
-u = Upd(term="alphorn"); u._update_buttons()
-check("update all: nothing shown to update, no button", not u.hero_btn.visible and not u.btn_updateall.visible)
+check("update all: every update", u.done == ("update", ["alpha", "beta"]) and u.btn_updateall.label == "Update All")
+u = Upd("beta"); u._on_update_all(); u._update_buttons()
+check("update all: one unticked, only the others, and the button says so",
+      u.done == ("update", ["alpha"]) and u.btn_updateall.label == "Update 1 Selected")
+u = Upd("alpha", "beta"); u._update_buttons()
+check("update all: none ticked, nothing to press", not u.btn_updateall.on)
+
+# ---- titles, activity ----
+check("titles from names", [main.title_from(n) for n in ("kiwi-updater", "kiwi-killswitch", "gnome-monitor", "kiwi-plugin-vpn", "syncman")]
+      == ["Kiwi Apps", "Kiwi Kill Switch", "GNOME Monitor", "VPN", "Syncman"])
+import os, tempfile, time
+f = tempfile.NamedTemporaryFile("w", delete=False, suffix=".act")
+f.write("100\tinstall\ta\tok\t1.0\tyou\t\nrubbish\n200\tupdate\ta\tfailed\t1.0\ttimer\tno space\n300\tfuture\ta\tok\n400\tupdate\ta\tok\t1.1"); f.close()
+es = main.read_activity(f.name); os.unlink(f.name)
+check("activity: newest first, what is not a line is left out", [(e["time"], e["ok"], e["timer"]) for e in es]
+      == [(400, True, False), (200, False, True), (100, True, False)] and main.read_activity("/nope") == [])
+check("activity: in words", [main.activity_line(e, "A") for e in es] == ["Updated A to 1.1", "Could not update A", "Installed A 1.0"])
+now = time.mktime((2026, 3, 1, 12, 0, 0, 0, 0, -1))
+check("activity: when", [main.when_text(now - d, now) for d in (60, 86400, 86400 * 3)]
+      == ["Today, 11:59", "Yesterday, 12:00", "26 Feb, 12:00"], )
 
 # ---- a refresh that failed is not an empty listing (fixplan N11) ----
 import subprocess
@@ -238,7 +242,7 @@ check("failed refresh: the rows stay, the error is shown",
       w.populated == [] and len(w.toasts) == 1 and "exited with 1" in "".join(w.log))
 check("failed refresh: not busy any more, and the queued job runs",
       w.refreshing is False and w.busy is False and w.next == 1)
-check("failed refresh: the title says it was not checked", "not checked" in (w.title.text or ""))
+check("failed refresh: the title says it was not checked", "Not checked" in (w.title.text or ""))
 w = FakeWin()
 Win._check_listed(w, [], {}, None)
 check("a listing that worked and is empty still empties the window", w.populated == [[]])

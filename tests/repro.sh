@@ -2468,12 +2468,129 @@ t_SC5() { # a catalog key pinned ahead holds from the first fetch (scan finding 
 }
 
 
+t_RI1() { # kiwi's own installer: all of it or none of it (review of 2026-12-20, R2)
+    local r=() rc src=/opt/kt-ri1 b=$TH/.local/bin lib=$TH/.local/share/kiwi-updater/lib/kiwi_apps old
+    rm -rf $src; cp -r $W $src; chown -R $T $src
+    inst() { runuser -u $T -- env -i HOME=$TH USER=$T KIWI_GUI=1 PATH=${P:-$STUBS:/usr/bin:/bin} bash $src/install.sh "${1:-install}" </dev/null >/tmp/kt-ri1.log 2>&1; }
+    inst; rc=$?
+    [[ $rc -eq 0 && -x $b/kiwi && -f $lib/ui/main.py ]] && r+=("install=ok") || r+=("install=rc$rc")
+    old="$(sha256sum < $b/kiwi)"; echo OLD > $lib/OLD; chown $T $lib/OLD
+    # the disk is full while Kiwi Apps is being copied: a cp that stops halfway
+    mkdir -p /tmp/kt-ri1-bin
+    printf '#!/bin/sh\ncase "$*" in *kiwi_apps*) mkdir -p "$3"; echo x > "$3/half"; exit 1 ;; esac\nexec /usr/bin/cp "$@"\n' > /tmp/kt-ri1-bin/cp; chmod 755 /tmp/kt-ri1-bin /tmp/kt-ri1-bin/cp
+    sed -i 's/^KIWI_VERSION=.*/KIWI_VERSION=99.0.0/' $src/bin/kiwi
+    P=/tmp/kt-ri1-bin:$STUBS:/usr/bin:/bin inst update; rc=$?
+    [[ $rc -ne 0 && "$(sha256sum < $b/kiwi)" == "$old" && -f $lib/OLD && -f $lib/ui/main.py && ! -e $lib/half ]] &&
+        r+=("disk-full=old-kept") || r+=("disk-full=BROKEN(rc$rc)")
+    # a new kiwi that does not even parse
+    cp $src/bin/kiwi /tmp/kt-ri1-kiwi; echo 'if then' >> $src/bin/kiwi; inst update; rc=$?
+    [[ $rc -ne 0 && "$(sha256sum < $b/kiwi)" == "$old" ]] && r+=("no-parse=old-kept") || r+=("no-parse=BROKEN")
+    # one that parses and does not start
+    { echo '#!/usr/bin/env bash'; echo 'exit 3'; } > $src/bin/kiwi; inst update; rc=$?
+    [[ $rc -ne 0 && "$(sha256sum < $b/kiwi)" == "$old" && -f $lib/OLD ]] && r+=("no-start=old-back") || r+=("no-start=BROKEN")
+    # and a good one still goes through, with nothing left lying around
+    cp /tmp/kt-ri1-kiwi $src/bin/kiwi; inst update; rc=$?
+    [[ $rc -eq 0 && ! -e $lib/OLD && -z "$(find $TH/.local $TH/.config -name '*.kiwi-new' -o -name '*.kiwi-old')" ]] &&
+        grep -q '^KIWI_VERSION=99.0.0' $b/kiwi && r+=("good=updated,clean") || r+=("good=rc$rc")
+    f() { [[ " ${r[*]} " == *" install=ok disk-full=old-kept no-parse=old-kept no-start=old-back good=updated,clean "* ]]; }
+    check RI1 "${r[*]}" f; rm -rf $src
+}
+
+t_RI2() { # an app's failed update puts its files back, or says that it could not (same review, R2)
+    local r=() o rc m
+    mkapp a ri2 user 'mkdir -p $KIWI_PREFIX/share/ri2; echo one > $KIWI_PREFIX/share/ri2/a; echo one > $KIWI_PREFIX/share/ri2/b'
+    ku catalog add $GITROOT/a/x.git >/dev/null 2>&1; ku add $GITROOT/a/ri2.git >/dev/null 2>&1; ku install ri2 >/dev/null 2>&1
+    m=$TH/.local/share/ri2
+    [[ "$(cat $m/a $m/b)" == $'one\none' ]] && r+=("installed") || r+=("NOT-installed")
+    ( cd /tmp/kt-work-a-ri2 && sed -i 's/^mkdir.*/echo two > $KIWI_PREFIX\/share\/ri2\/a; exit 1/' install.sh ); release a ri2 v2.0.0
+    o="$(ku update ri2 2>&1)"; rc=$?
+    [[ $rc -ne 0 && "$(cat $m/a $m/b)" == $'one\none' && "$(head -1 "$(urepo ri2)/.kiwi-installed")" == "$(git -C /tmp/kt-work-a-ri2 rev-parse 'v1.0.0^{commit}')" ]] &&
+        r+=("files=old-again") || r+=("files=MIXED")
+    [[ ! -e $(urepo ri2)/.kiwi-repair ]] && r+=("no-repair-needed") || r+=("repair?")
+    # an installer that says it changes nothing when it fails is not run again
+    ( cd /tmp/kt-work-a-ri2 && echo INSTALLER_STAGED=yes >> kiwi.manifest && git commit -qam staged ); release a ri2 v2.1.0
+    o="$(ku update ri2 2>&1)"; [[ $(grep -c 'running install.sh' <<<"$o") -eq 1 ]] && r+=("staged=once") || r+=("staged=again")
+    # the old release's installer cannot run either
+    ( cd /tmp/kt-work-a-ri2 && sed -i '/^INSTALLER_STAGED/d' kiwi.manifest && git commit -qam unstaged ); release a ri2 v2.2.0
+    chmod 555 $m; rm -f $m/b 2>/dev/null; chown root $m $m/a; chmod 444 $m/a
+    o="$(ku update ri2 2>&1)"; rc=$?
+    [[ $rc -ne 0 && -e $(urepo ri2)/.kiwi-repair ]] && r+=("both-fail=repair-required") || r+=("both-fail=SILENT")
+    [[ "$(ku list --porcelain --no-sync 2>/dev/null | awk -F'\t' '$1=="ri2"{print $4}')" == partial ]] && r+=("list=partial") || r+=("list=installed")
+    # fixed, and the good release is the one that is recorded: it still has to run
+    chown -R $T $m; chmod 755 $m; chmod 644 $m/a
+    ( cd /tmp/kt-work-a-ri2 && git push -q origin :refs/tags/v2.0.0 :refs/tags/v2.1.0 :refs/tags/v2.2.0 )
+    echo broken > $m/a
+    ku update ri2 >/dev/null 2>&1; rc=$?
+    [[ $rc -eq 0 && "$(cat $m/a $m/b)" == $'one\none' && ! -e $(urepo ri2)/.kiwi-repair ]] && r+=("repaired") || r+=("NOT-repaired(rc$rc)")
+    f() { [[ " ${r[*]} " == *" installed files=old-again no-repair-needed staged=once both-fail=repair-required list=partial repaired "* ]]; }
+    check RI2 "${r[*]}" f
+}
+
+t_RI3() { # what somebody removed or switched off stays that way (same review, R3)
+    local r=() rc c=$TH/.config/kiwi-updater st=/tmp/kt-ri3-timer src=/opt/kt-ri3
+    rm -rf $src; cp -r $W $src; chown -R $T $src
+    # a systemctl that remembers: enable, disable, is-enabled; "offline" is no user session
+    cat > $STUBS/systemctl <<EOF
+#!/bin/sh
+[ -e $st.offline ] && exit 1
+case "\$*" in
+  *is-enabled*) cat $st 2>/dev/null || { echo disabled; exit 1; }; grep -q enabled $st ;;
+  *disable*) rm -f $st ;;
+  *enable*)  echo enabled > $st ;;
+esac
+EOF
+    chmod 755 $STUBS/systemctl
+    inst() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin bash $src/install.sh "$1" --cli-only </dev/null >/dev/null 2>&1; }
+    chmod 777 /tmp
+    inst install; grep -q kiwi-catalog $c/catalogs.list && [[ -e $st ]] && r+=("first=both-on") || r+=("first=missing")
+    sed -i '/kiwi-catalog/d' $c/catalogs.list; rm -f $st
+    inst update
+    grep -q kiwi-catalog $c/catalogs.list && r+=("catalog=BACK") || r+=("catalog=stays-away")
+    [[ -e $st ]] && r+=("timer=BACK") || r+=("timer=stays-off")
+    # an own choice of catalogs and a timer that is on: nothing is lost either
+    echo https://kiwi.test/c/own.git >> $c/catalogs.list; echo enabled > $st; inst update
+    grep -q own.git $c/catalogs.list && [[ -e $st ]] && r+=("own=kept") || r+=("own=LOST")
+    # installed without a session (ssh, a container): the timer comes with the next update that has one
+    inst uninstall; rm -f $st; : > $st.offline; inst install; rc=$?; rm -f $st.offline; inst update
+    [[ $rc -eq 0 && -e $st ]] && r+=("late-session=on") || r+=("late-session=OFF(rc$rc)")
+    # root's list the same way
+    rm -rf /etc/kiwi-updater; mkdir -p /etc/kiwi-updater
+    # shellcheck disable=SC1090
+    ( source <(sed -n '/^DEFAULT_CATALOG=/p; /^seed_catalogs() {/,/^}/p' $W/install.sh) 2>/dev/null; say() { :; }
+      seed_catalogs /etc/kiwi-updater/catalogs.list x && grep -q kiwi-catalog /etc/kiwi-updater/catalogs.list &&
+      echo '# mine' > /etc/kiwi-updater/catalogs.list && seed_catalogs /etc/kiwi-updater/catalogs.list x &&
+      ! grep -q kiwi-catalog /etc/kiwi-updater/catalogs.list ) && r+=("root=stays-away") || r+=("root=BACK")
+    # a root part that failed is not a success
+    rootkiwi; runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin bash $src/install.sh update --with-system --cli-only </dev/null >/dev/null 2>&1; rc=$?
+    (( rc )) && r+=("root-part-failed=said") || r+=("root-part-failed=exit0")
+    stub_systemctl 0; rm -rf $src
+    f() { [[ " ${r[*]} " == *" first=both-on catalog=stays-away timer=stays-off own=kept late-session=on root=stays-away root-part-failed=said "* ]]; }
+    check RI3 "${r[*]}" f
+}
+
+t_RI4() { # an update accounts for every app (same review, R3)
+    local r=() o a
+    for a in cur upd pin gone away bad; do mkapp a ri4$a user; ku add $GITROOT/a/ri4$a.git >/dev/null 2>&1; done
+    ku install ri4cur ri4upd ri4pin ri4gone ri4away ri4bad >/dev/null 2>&1
+    release a ri4upd v1.1.0; release a ri4pin v1.1.0; ku pin ri4pin v1.0.0 >/dev/null 2>&1
+    ( cd /tmp/kt-work-a-ri4bad && echo 'exit 1' >> install.sh ); release a ri4bad v1.1.0
+    sed -i '/ri4gone/d' $TH/.config/kiwi-updater/apps.list; rm -rf $GITROOT/a/ri4away.git
+    o="$(ku update 2>/dev/null | tail -1)"
+    for a in "1 up to date" "1 pinned (ri4pin)" "1 updated (ri4upd)" "1 in no list any more, not checked (ri4gone)" \
+             "1 could not be checked (ri4away)" "1 failed (ri4bad)"; do
+        [[ $o == *"$a"* ]] && r+=("ok") || r+=("missing:${a// /_}")
+    done
+    f() { [[ "${r[*]}" == "ok ok ok ok ok ok" ]]; }
+    check RI4 "${r[*]} [$o]" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

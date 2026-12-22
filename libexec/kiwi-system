@@ -1208,6 +1208,34 @@ tree_moved() { # repo_dir -> is this installed app's checkout NOT on its recorde
     [[ $h == ref:* ]] && h="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
     [[ -n $h && $h != "$m" ]]
 }
+# An update whose installer failed may have replaced some of the app's files
+# and not others. Moving the checkout back repairs kiwi's idea of the app, not
+# the app (R2 of the review of 2026-12-20). So the installer of the release
+# that was installed runs again, from its own checkout. If that fails too the
+# app is marked: `kiwi list` and `kiwi doctor` say so, and the next update runs
+# its installer whatever release is current. An app whose installer changes
+# nothing when it fails says so (INSTALLER_STAGED=yes) and is left alone.
+after_failed_update() { # scope dir name recorded_sha
+    local scope="$1" dir="$2" name="$3" before="$4" staged
+    [[ -n $before ]] || return 0
+    staged="$(manifest_get "$dir" INSTALLER_STAGED no)"
+    back_to_recorded "$dir" "$before"
+    [[ "$(local_head "$dir")" == "$before" ]] || { mark_repair "$dir" "$name"; return 0; }
+    [[ $staged == yes ]] && return 0
+    info "$name: putting the files of the installed release back"
+    if run_installer "$scope" "$dir" update; then
+        rm -f "$dir/.kiwi-repair"
+        warn "$name: back on the release from before ($(manifest_get "$dir" VERSION "?"))"
+    else
+        mark_repair "$dir" "$name"
+    fi
+}
+mark_repair() { # dir name
+    : > "$1/.kiwi-repair" 2>/dev/null || true
+    warn "$2: REPAIR REQUIRED — the update failed, and so did putting the release from before back."
+    warn "  Some of its files may be from one release and some from the other."
+    warn "  When the cause is fixed: kiwi update $2"
+}
 restore_installed() { # repo_dir -> check the recorded commit out again; fails if it cannot
     tree_moved "$1" || return 0
     local m; read -r m < "$1/.kiwi-installed"
@@ -2008,7 +2036,7 @@ install_one() { # scope url opts
     RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" "$action" || {
         warn "$(app_name "$scope" "$url"): the $action step failed — not recording it as installed"
-        back_to_recorded "$dir" "$before"; RUN_GUI=""
+        after_failed_update "$scope" "$dir" "$(app_name "$scope" "$url")" "$before"; RUN_GUI=""
         return 1
     }
     record_installed "$dir" "$(app_name "$scope" "$url")" "$before" "$want" || { RUN_GUI=""; return 1; }
@@ -2036,7 +2064,7 @@ record_installed() { # repo_dir name recorded_sha_before installed_sha
         warn "$2: its clone was moved to another commit while its installer ran — putting it back on ${4:0:12}"
         checkout_target "$1" "$4" || warn "  could not; the record names ${4:0:12}, and the next update puts the clone right"
     fi
-    write_marker "$1" "${4:-}" && return 0
+    write_marker "$1" "${4:-}" && { rm -f "$1/.kiwi-repair"; return 0; }
     warn "$2: its installer ran, but kiwi could not record that in $1/.kiwi-installed"
     if [[ -n $3 ]]; then
         warn "  the record still names the release from before; the next update runs the installer again"
@@ -2301,6 +2329,43 @@ cmd_trust() { # [--system] <app>: forget the pinned key; the next authenticated 
     fi
 }
 
+# What became of each app of an update, one state per app: the worst of its
+# parts. An app that was not asked about must not disappear in a run that says
+# nothing (R3 of the review of 2026-12-20).
+declare -A TALLY=()
+TALLY_STATES=(current pinned updated held unlisted waiting unchecked failed)     # better to worse
+tally() { # url state
+    local n i old=-1 new=-1; n="$(dir_name "$1")"
+    for i in "${!TALLY_STATES[@]}"; do
+        [[ ${TALLY_STATES[$i]} == "${TALLY[$n]:-}" ]] && old=$i
+        [[ ${TALLY_STATES[$i]} == "$2" ]] && new=$i
+    done
+    (( new > old )) && TALLY[$n]="$2"
+    return 0
+}
+tally_line() { # -> one line on stdout, the states that need an answer with their apps
+    local st n parts=() names count
+    for st in "${TALLY_STATES[@]}"; do
+        names=(); for n in "${!TALLY[@]}"; do [[ ${TALLY[$n]} == "$st" ]] && names+=("$n"); done
+        count=${#names[@]}; (( count )) || continue
+        mapfile -t names < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort)
+        case "$st" in
+            current)   parts+=("$count up to date") ;;
+            pinned)    parts+=("$count pinned (${names[*]})") ;;
+            updated)   parts+=("$count updated (${names[*]})") ;;
+            held)      parts+=("$count newer than its source (${names[*]})") ;;
+            unlisted)  parts+=("$count in no list any more, not checked (${names[*]})") ;;
+            waiting)   parts+=("$count waiting for root (${names[*]})") ;;
+            unchecked) parts+=("$count could not be checked (${names[*]})") ;;
+            failed)    parts+=("$count failed (${names[*]})") ;;
+        esac
+    done
+    (( ${#parts[@]} )) || return 0
+    local joined="${parts[0]}" i
+    for (( i=1; i<${#parts[@]}; i++ )); do joined+=", ${parts[$i]}"; done
+    printf '%s\n' "$joined"
+}
+
 update_one() { # scope url opts   (appends to global UPDATED array)
     local scope="$1" url="$2" opts="${3:-}"
     local name; name="$(app_name "$scope" "$url")"
@@ -2321,15 +2386,17 @@ update_one() { # scope url opts   (appends to global UPDATED array)
         warn "$name: the newest release offered is older than the installed one — not downgrading"
         warn "  (a release tag was removed or moved upstream; to go back on purpose, pin it:"
         warn "   kiwi pin$sysflag $name <tag>)"
+        tally "$url" held
         return 0
     fi
     local src=0
     sync_repo "$scope" "$url" "$opts" >/dev/null || src=$?
-    (( src == 2 )) && return 1        # release_trusted said why
+    (( src == 2 )) && { tally "$url" failed; return 1; }        # release_trusted said why
     if (( src )); then
         # Not "up to date": nothing was checked. HEAD had simply not moved
         # because ls-remote or fetch failed.
         warn "$name: could not check for updates"
+        tally "$url" unchecked
         # Being offline is routine for the background timer, so --all only
         # warns; an app asked for by name is a real failure.
         (( ALL_MODE )) && return 0
@@ -2341,19 +2408,24 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     local regui=0
     [[ -n $GUI_CHOICE && "$(marker_gui "$scope" "$url")" != "$GUI_CHOICE" ]] && regui=1
     local want; want="$(local_head "$dir")"      # what sync_repo checked out
-    if [[ $want == "$before" && ${FORCE:-0} -eq 0 && $regui -eq 0 ]]; then
+    if [[ $want == "$before" && ${FORCE:-0} -eq 0 && $regui -eq 0 && ! -e $dir/.kiwi-repair ]]; then
         log "$name is up to date"
+        if [[ -n "$(entry_opt "$opts" ref "")" ]]; then tally "$url" pinned; else tally "$url" current; fi
         return 0
     fi
-    if not_as_shown "$scope" "$url" "$want"; then back_to_recorded "$dir" "$before"; return 1; fi
+    if not_as_shown "$scope" "$url" "$want"; then
+        back_to_recorded "$dir" "$before"; tally "$url" failed; return 1
+    fi
     RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" update || {
         warn "$name: the update step failed — keeping the recorded version, will retry next run"
-        back_to_recorded "$dir" "$before"; RUN_GUI=""
+        after_failed_update "$scope" "$dir" "$name" "$before"; RUN_GUI=""
+        tally "$url" failed
         return 1
     }
-    record_installed "$dir" "$name" "$before" "$want" || { RUN_GUI=""; return 1; }
+    record_installed "$dir" "$name" "$before" "$want" || { RUN_GUI=""; tally "$url" failed; return 1; }
     RUN_GUI=""
+    tally "$url" updated
     local ver; ver="$(manifest_get "$dir" VERSION "?")"
     if (( regui )) && [[ "$(local_head "$dir")" == "$before" ]]; then
         # what the app does with the choice is its installer's: kiwi passes
@@ -2447,6 +2519,7 @@ collect_targets() { # all|names...
         # removed, from its own clone and offline. Nothing is fetched for it.
         if is_orphan "$opts"; then
             if [[ $CMD != uninstall ]]; then
+                tally "$url" unlisted
                 if (( ALL_MODE )); then
                     log "${c_dim}$(dir_name "$url"): its source is no longer in any list — not updated${c_off}"
                 else
@@ -2466,6 +2539,7 @@ collect_targets() { # all|names...
         fi
         dir="$(sync_meta "$url" "$opts")" || {
             warn "cannot reach $url"
+            tally "$url" unchecked
             # Asked for and not done is a failure of this run (N12): one app
             # out of reach beside a healthy one installed the one and exited 0.
             # Not for the timer's `update --all`, where offline is routine.
@@ -2483,7 +2557,7 @@ collect_targets() { # all|names...
         # "nothing to do" is not a failure for --all. The system timer runs
         # `update --all --system` on machines that legitimately have no system
         # apps, and dying there marked the unit failed every six hours.
-        [[ $1 == --all ]] && { log "nothing to do"; exit 0; }
+        [[ $1 == --all ]] && { log "nothing to do${TALLY[*]:+: $(tally_line)}"; exit 0; }
         # named, installed, and deliberately left alone: that is a failure to
         # do what was asked
         (( unlisted )) && exit 1
@@ -2524,6 +2598,7 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
                 # Timer mode: root's own timer moves the root half on its
                 # schedule, and the user half follows on this timer's next run.
                 # That is the intended order, not a problem.
+                tally "$url" waiting
                 if [[ ${KIWI_UNATTENDED:-0} == 1 && $(system_mode) == timer ]]; then
                     log "${c_dim}$nm: waits for root's timer to update its root half, then follows${c_off}"
                     continue
@@ -2605,6 +2680,14 @@ dispatch() { # verb extra_flag
 
     local rc=$rc_pre
     UPDATED=()
+    # the root halves as they are now, to tell afterwards which ones moved
+    local -A sys_before=(); local si
+    if [[ $verb == update && $SIDE -ne 0 && ${#sys_names[@]} -gt 0 ]]; then
+        for si in "${!T_URL[@]}"; do
+            [[ ${T_SCOPE[$si]} == system ]] && is_installed system "${T_URL[$si]}" &&
+                sys_before[${T_URL[$si]}]="$(marker_sha "$(scope_dir system "${T_URL[$si]}")")"
+        done
+    fi
     # An update does the root halves first (FIXPLAN-2.10 R1): for an app with
     # both, a new user half (a settings app, a GNOME extension) must not end up
     # talking to an old root half (its daemon). Install and uninstall keep the
@@ -2734,6 +2817,21 @@ dispatch() { # verb extra_flag
         sys_state_reload
     fi
 
+    for si in "${!T_URL[@]}"; do
+        [[ ${T_SCOPE[$si]} == system && -n ${sys_before[${T_URL[$si]}]:-} ]] || continue
+        local st4 sh4
+        st4="$(remote_target "${T_URL[$si]}" "${T_OPTS[$si]}" || true)"; st4="${st4%%$'\t'*}"
+        if [[ -z $st4 ]]; then sh4=unchecked
+        else sh4="$(scope_state system "${T_URL[$si]}" "${T_OPTS[$si]}" "$st4")"; fi
+        case "$sh4" in
+            current) if [[ "$(marker_sha "$(scope_dir system "${T_URL[$si]}")")" != "${sys_before[${T_URL[$si]}]}" ]]
+                     then sh4=updated; fi ;;
+            behind)  sh4=waiting ;;
+            *)       sh4=unchecked ;;
+        esac
+        tally "${T_URL[$si]}" "$sh4"
+    done
+
     (( root_first )) && dispatch_here "$verb" 1
 
     if [[ $verb == update && ${#UPDATED[@]} -gt 0 ]] && (( NOTIFY )) && have notify; then
@@ -2742,6 +2840,11 @@ dispatch() { # verb extra_flag
     # what the user side knows about the system scope, after every change
     write_state || rc=1
 
+    # the totals; root's part says them only for its own --all, not for the
+    # names your kiwi handed to it, which are in your kiwi's line already
+    if [[ $verb == update ]] && (( ALL_MODE || ${#TALLY[@]} > 1 )) && (( ! KIWI_SYSTEM || ALL_MODE )); then
+        info "$(tally_line)"
+    fi
     (( had_user )) && sync_app_folder
     [[ $verb == update && $SIDE -ne 0 ]] && note_root_skew
     return $rc
@@ -2833,6 +2936,12 @@ cmd_list() {
             status="partial"
         else
             status="not-installed"
+        fi
+        # a failed update left it in pieces (after_failed_update)
+        if (( inst )); then
+            for sc in $inst_scs; do
+                [[ -e "$(scope_dir "$sc" "$url")/.kiwi-repair" ]] && status="partial"
+            done
         fi
         if (( inst )); then
             # a cli+gui app on a headless box really did only get the CLI.
@@ -3287,6 +3396,9 @@ $(root_skew_advice "$have")"
   Updates refuse to switch source silently. Remove it first: kiwi uninstall $(dir_name "$url")"
             elif [[ -z "$(marker_sha "$dir")" ]]; then
                 _bad "$(dir_name "$url") ($sc) has an installed marker with no commit in it: $dir"
+            elif [[ -e $dir/.kiwi-repair ]]; then
+                _bad "$(dir_name "$url") ($sc) needs repair: an update failed, and so did putting the release
+  from before back. kiwi update $(dir_name "$url")"
             else
                 _good "$(dir_name "$url") ($sc)"
             fi
@@ -3334,6 +3446,10 @@ $(root_skew_advice "$have")"
         if [[ $SIDE -ne 0 ]]; then
             if [[ "$(systemctl --user is-enabled kiwi-updater.timer 2>/dev/null || true)" == enabled ]]; then
                 _good "user timer is enabled"
+            elif [[ -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kiwi-updater.timer" && ! -e "$USER_DATA_DIR/timer-wanted" &&
+                    "$(systemctl --user is-enabled kiwi-updater.timer 2>/dev/null || true)" == disabled ]]; then
+                _note "the user update timer is switched off, so nothing is updated in the background
+  (on again: systemctl --user enable --now kiwi-updater.timer)"
             else
                 _bad "the user update timer is not enabled.
   systemctl --user enable --now kiwi-updater.timer"

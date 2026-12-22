@@ -334,7 +334,106 @@ self_markers_commit() { # exit status of the script
     fi
     return 0
 }
-trap 'self_markers_commit $?' EXIT
+
+# --- putting files in place (R2 of the review of 2026-12-20) -------------------
+# This script used to write each file straight over the old one, and to delete
+# the Kiwi Apps folder before copying the new one. A full disk or a kill in
+# between left half a kiwi, and kiwi is what would have repaired it. Now:
+#   put, put_text, put_dir  write a copy next to the target and compare it;
+#   activate                moves all copies into place, one rename each, and
+#                           keeps what was there;
+#   installed_ok            drops what was kept, once the new files have run;
+#   on_exit                 puts it all back when the script fails before that.
+STAGED=(); ACTIVE=()
+put() { # mode source target
+    mkdir -p "$(dirname "$3")"
+    rm -rf "$3.kiwi-new"
+    install -m "$1" "$2" "$3.kiwi-new"
+    [[ "$(sha256sum < "$2")" == "$(sha256sum < "$3.kiwi-new")" ]] ||
+        { echo "error: the copy of $2 is not complete (is the disk full?)" >&2; return 1; }
+    STAGED+=("$3")
+}
+put_text() { # mode target      (the contents on stdin; not from a pipe, which would be a subshell)
+    mkdir -p "$(dirname "$2")"
+    rm -rf "$2.kiwi-new"
+    cat > "$2.kiwi-new"; chmod "$1" "$2.kiwi-new"
+    [[ -s $2.kiwi-new ]] || { echo "error: could not write $2 (is the disk full?)" >&2; return 1; }
+    STAGED+=("$2")
+}
+put_dir() { # source target
+    # stopped between the two renames of an earlier run: the old one is still there
+    [[ -e $2 || ! -d $2.kiwi-old ]] || mv -T "$2.kiwi-old" "$2"
+    mkdir -p "$(dirname "$2")"
+    rm -rf "$2.kiwi-new"
+    cp -r "$1" "$2.kiwi-new"
+    find "$2.kiwi-new" -name __pycache__ -type d -prune -exec rm -rf {} +
+    STAGED+=("$2")
+}
+activate() {
+    local t
+    for t in ${STAGED[@]+"${STAGED[@]}"}; do
+        rm -rf "$t.kiwi-old"
+        if [[ -d $t.kiwi-new ]]; then
+            [[ ! -e $t ]] || mv -T "$t" "$t.kiwi-old"
+            ACTIVE+=("$t")
+            mv -T "$t.kiwi-new" "$t"
+        else
+            # a second name for the old file, so it is never away
+            [[ ! -e $t ]] || ln -PT "$t" "$t.kiwi-old" 2>/dev/null || cp -aT "$t" "$t.kiwi-old"
+            ACTIVE+=("$t")
+            mv -fT "$t.kiwi-new" "$t"
+        fi
+    done
+    STAGED=()
+}
+installed_ok() {
+    local t
+    for t in ${ACTIVE[@]+"${ACTIVE[@]}"}; do rm -rf "$t.kiwi-old"; done
+    ACTIVE=()
+    self_markers_commit 0; SELF_PENDING=()
+}
+on_exit() { # exit status of the script
+    local t
+    for t in ${STAGED[@]+"${STAGED[@]}"}; do rm -rf "$t.kiwi-new"; done
+    if [[ $1 -ne 0 && ${#ACTIVE[@]} -gt 0 ]]; then
+        echo "error: the installation did not finish — putting the previous files back" >&2
+        for t in "${ACTIVE[@]}"; do
+            rm -rf "$t.kiwi-new"
+            if [[ -e $t.kiwi-old ]]; then rm -rf "$t"; mv -T "$t.kiwi-old" "$t"; else rm -rf "$t"; fi
+        done
+    fi
+    self_markers_commit "$1"
+}
+trap 'on_exit $?' EXIT
+trap 'exit 130' INT TERM HUP      # stopped is not finished: on_exit must see a failure
+
+# Is this the first installation here, or an update? A default is a starting
+# point, not a setting kiwi enforces: a catalog somebody removed and a timer
+# somebody switched off came back with every update (R3 of the same review).
+seed_catalogs() { # file header-comment
+    [[ ! -e $1 ]] || return 0
+    printf '# %s\n%s\n' "$2" "$DEFAULT_CATALOG" > "$1.kiwi-new" && mv -fT "$1.kiwi-new" "$1"
+    say "registered default catalog ($DEFAULT_CATALOG)"
+}
+# enable_timer was_there wanted-file systemctl-args...: switch a timer on with
+# the first installation, or when an earlier one could not (no systemd session
+# then: the wanted-file says so). Otherwise it stays as it is.
+enable_timer() { # was_there(0|1) wanted-file unit [--user]
+    local was="$1" wanted="$2" unit="$3" u=() st; [[ ${4:-} == --user ]] && u=(--user)
+    systemctl ${u[@]+"${u[@]}"} daemon-reload 2>/dev/null || true
+    if (( was )) && [[ ! -e $wanted ]]; then
+        st="$(systemctl ${u[@]+"${u[@]}"} is-enabled "$unit" 2>/dev/null || true)"
+        case "$st" in
+            enabled*) systemctl ${u[@]+"${u[@]}"} start "$unit" 2>/dev/null || true ;;
+            disabled|masked*)
+                say "$unit is switched off and stays off (on again: systemctl ${u[*]:+${u[*]} }enable --now $unit)" ;;
+        esac
+        return 0
+    fi
+    if systemctl ${u[@]+"${u[@]}"} enable --now "$unit" 2>/dev/null; then rm -f "$wanted"; return 0; fi
+    : > "$wanted" 2>/dev/null || true
+    return 1
+}
 
 register_self() { # list-file repos-dir
     local url
@@ -430,7 +529,8 @@ pin_default_catalog() { # signers dir
 
 user_install() {
     say "installing kiwi to $USER_BIN"
-    install -Dm755 "$SRC/bin/kiwi" "$USER_BIN/kiwi"
+    bash -n "$SRC/bin/kiwi"
+    put 755 "$SRC/bin/kiwi" "$USER_BIN/kiwi"
     # kiwi checks your apps' releases since 2.10 (FIXPLAN-2.10 V2). Its own key
     # is known, so for a checkout of kiwi-updater's own repository it is pinned
     # here rather than trusted on first use — as root's bootstrap does.
@@ -443,32 +543,50 @@ user_install() {
     fi
     pin_default_catalog "${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater/signers"
     # for app authors: signed releases in two commands (docs/signing.md)
-    install -Dm755 "$SRC/bin/kiwi-release" "$USER_BIN/kiwi-release"
+    put 755 "$SRC/bin/kiwi-release" "$USER_BIN/kiwi-release"
+    # bash completion is a plain file; no service, nothing to enable
+    put 644 "$SRC/data/bash-completion/kiwi" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/kiwi"
+    # the timer's units; it is switched on last, below
+    local had_timer=0 gui=0
+    [[ -e $USER_UNIT_DIR/kiwi-updater.timer ]] && had_timer=1
+    put 644 "$SRC/data/systemd/kiwi-updater.service" "$USER_UNIT_DIR/kiwi-updater.service"
+    put 644 "$SRC/data/systemd/kiwi-updater.timer"   "$USER_UNIT_DIR/kiwi-updater.timer"
 
     if want_gui; then
+        gui=1
         say "installing kiwi-gui + desktop entry + icon"
-        install -Dm755 "$SRC/gui/kiwi-gui" "$USER_BIN/kiwi-gui"
-        mkdir -p "$USER_APPS"
+        put 755 "$SRC/gui/kiwi-gui" "$USER_BIN/kiwi-gui"
         # file name must match the GTK application id for GNOME Shell association
-        sed "s|^Exec=.*|Exec=$USER_BIN/kiwi-gui|" "$SRC/data/kiwi.desktop" \
-            > "$USER_APPS/eu.kiwinetwork.KiwiUpdater.desktop"
-        rm -f "$USER_APPS/kiwi-gui.desktop"   # pre-1.0 name
+        put_text 644 "$USER_APPS/eu.kiwinetwork.KiwiUpdater.desktop" \
+            < <(sed "s|^Exec=.*|Exec=$USER_BIN/kiwi-gui|" "$SRC/data/kiwi.desktop")
         # Kiwi Apps is the Python package kiwi_apps; kiwi-gui above only
         # finds and starts it. With it: the stock icon, which Preferences →
         # App Icon goes back to.
-        rm -rf "${USER_DATA:?}/lib/kiwi_apps" "$USER_DATA/lib/data"
-        mkdir -p "$USER_DATA/lib"
-        cp -r "$SRC/src/kiwi_apps" "$USER_DATA/lib/kiwi_apps"
-        find "$USER_DATA/lib" -name __pycache__ -type d -prune -exec rm -rf {} +
-        install -Dm644 "$SRC/data/icons/eu.kiwinetwork.KiwiUpdater.svg" \
+        put_dir "$SRC/src/kiwi_apps" "$USER_DATA/lib/kiwi_apps"
+        python3 - "$USER_DATA/lib/kiwi_apps.kiwi-new" <<'PY'
+import ast, pathlib, sys
+for f in pathlib.Path(sys.argv[1]).rglob("*.py"):
+    ast.parse(f.read_text(encoding="utf-8"), str(f))
+PY
+        put 644 "$SRC/data/icons/eu.kiwinetwork.KiwiUpdater.svg" \
             "$USER_DATA/lib/data/eu.kiwinetwork.KiwiUpdater.svg"
+        put 644 "$SRC/data/icons/eu.kiwinetwork.KiwiUpdater.svg" \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiUpdater.svg"
+    fi
+
+    activate
+    # the new kiwi has to run before the old one is given up
+    [[ "$(bash "$USER_BIN/kiwi" version 2>/dev/null | head -1)" == "kiwi "* ]] ||
+        { echo "error: the new kiwi does not start" >&2; return 1; }
+
+    if (( gui )); then
+        rm -f "$USER_APPS/kiwi-gui.desktop"   # pre-1.0 name
         # until 2.8.1 the icon kit and the stock icon lay here loose
         rm -f "$USER_DATA/lib/kiwi_icon.py" "$USER_DATA/lib/eu.kiwinetwork.KiwiUpdater.svg"
-        # one scalable icon rather than a pile of bitmaps. An icon chosen in
-        # Preferences is drawn over it again, so an update does not undo it;
-        # the same step moves a gui.conf from before 2.9.0 to settings.json.
-        install -Dm644 "$SRC/data/icons/eu.kiwinetwork.KiwiUpdater.svg" \
-            "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiUpdater.svg"
+        # An icon chosen in Preferences is drawn over the stock one again, so
+        # an update does not undo it; the same step moves a gui.conf from
+        # before 2.9.0 to settings.json.
         "$USER_BIN/kiwi-gui" --apply-icon 2>/dev/null || true
         command -v gtk-update-icon-cache >/dev/null 2>&1 && \
             gtk-update-icon-cache -qtf "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" 2>/dev/null || true
@@ -489,17 +607,9 @@ from gi.repository import Adw; print("%d.%d" % (Adw.get_major_version(), Adw.get
         fi
     fi
 
-    # bash completion is a plain file; no service, nothing to enable
-    install -Dm644 "$SRC/data/bash-completion/kiwi" \
-        "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/kiwi"
-
     mkdir -p "$USER_CONF" "$USER_DATA/repos"
     seed_list "$USER_CONF/apps.list"     "kiwi user apps — one git URL per line; options: branch=<b> ref=<tag>"
-    seed_list "$USER_CONF/catalogs.list" "kiwi catalogs — git URLs of catalog repos (shared app lists)"
-    list_has "$USER_CONF/catalogs.list" "$DEFAULT_CATALOG" || {
-        echo "$DEFAULT_CATALOG" >> "$USER_CONF/catalogs.list"
-        say "registered default catalog ($DEFAULT_CATALOG)"
-    }
+    seed_catalogs "$USER_CONF/catalogs.list" "kiwi catalogs — git URLs of catalog repos (shared app lists)"
     register_self "$USER_CONF/apps.list" "$USER_DATA/repos"
     # lists an older kiwi wrote under umask 002 (Ubuntu) are group-writable,
     # which kiwi doctor rightly flags; they are only ever the user's own
@@ -509,14 +619,10 @@ from gi.repository import Adw; print("%d.%d" % (Adw.get_major_version(), Adw.get
     # on a machine up longer than OnBootSec it fires at once — so it used to
     # run `kiwi update --all` while this script was still writing the lists
     # it would read. Everything it needs exists by this point.
-    say "installing user update service"
-    install -Dm644 "$SRC/data/systemd/kiwi-updater.service" "$USER_UNIT_DIR/kiwi-updater.service"
-    install -Dm644 "$SRC/data/systemd/kiwi-updater.timer"   "$USER_UNIT_DIR/kiwi-updater.timer"
     # The timer is optional, and this script runs under set -e. `systemctl
     # --user` fails over ssh without lingering, in containers and under `su -`,
     # and that used to abort the install part way through.
-    if ! { systemctl --user daemon-reload &&
-           systemctl --user enable --now kiwi-updater.timer; } 2>/dev/null; then
+    if ! enable_timer "$had_timer" "$USER_DATA/timer-wanted" kiwi-updater.timer --user; then
         say "no systemd user session here — background updates are NOT enabled"
         say "  enable them later with: systemctl --user enable --now kiwi-updater.timer"
     fi
@@ -542,6 +648,17 @@ from gi.repository import Adw; print("%d.%d" % (Adw.get_major_version(), Adw.get
 
 user_update() { user_install; }
 
+# Before a purge: apps that stay installed, but whose record goes with it.
+left_behind() { # repos-dir
+    local d any=0
+    for d in "$1"/*/; do
+        [[ -f $d/.kiwi-installed && "$(basename "$d")" != kiwi-updater ]] || continue
+        (( any++ )) || say "WARNING: these apps stay installed, and nothing updates or removes them any more:"
+        say "  $(basename "$d")   $(git -c safe.directory='*' -C "$d" remote get-url origin 2>/dev/null || true)"
+    done
+    (( ! any )) || say "  (to have kiwi manage one again: install kiwi, 'kiwi add' its address, 'kiwi install' it)"
+}
+
 user_uninstall() {
     say "removing user service, binaries, desktop entry"
     systemctl --user disable --now kiwi-updater.timer 2>/dev/null || true
@@ -555,6 +672,7 @@ user_uninstall() {
           "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/eu.kiwinetwork.KiwiUpdater.svg"
     rm -rf "${USER_DATA:?}/lib"
     if (( PURGE )); then
+        left_behind "$USER_DATA/repos"
         say "purging $USER_CONF and $USER_DATA"
         rm -rf "$USER_CONF" "$USER_DATA"
     else
@@ -624,22 +742,25 @@ root_install() {
     # Root's own program: the system scope and nothing else, generated from
     # bin/kiwi (tools/build-system.sh). $SYS_BIN/kiwi stays as a path that
     # hands over to it (FIXPLAN-2.10 R2); until 3.0 it was a full copy of kiwi.
-    install -Dm755 "$SRC/libexec/kiwi-system" /usr/local/libexec/kiwi-system
-    local sv sp
+    bash -n "$SRC/libexec/kiwi-system"
+    put 755 "$SRC/libexec/kiwi-system" /usr/local/libexec/kiwi-system
+    local sv sp had_timer=0
     sv="$(sed -n 's/^KIWI_VERSION=//p' "$SRC/libexec/kiwi-system" | head -1)"
     sp="$(sed -n 's/^KIWI_PROTOCOL=//p' "$SRC/libexec/kiwi-system" | head -1)"
-    sed "s/@VERSION@/$sv/; s/@PROTOCOL@/$sp/" "$SRC/data/kiwi-shim" > "$SYS_BIN/kiwi.tmp"
-    chmod 755 "$SYS_BIN/kiwi.tmp"; mv -f "$SYS_BIN/kiwi.tmp" "$SYS_BIN/kiwi"
+    put_text 755 "$SYS_BIN/kiwi" < <(sed "s/@VERSION@/$sv/; s/@PROTOCOL@/$sp/" "$SRC/data/kiwi-shim")
     # /usr/local: writable everywhere, including Fedora Atomic's immutable /usr
-    install -Dm644 "$SRC/data/bash-completion/kiwi" \
+    put 644 "$SRC/data/bash-completion/kiwi" \
         /usr/local/share/bash-completion/completions/kiwi
+    activate
+    # root's new program has to run before the old one is given up
+    /usr/local/libexec/kiwi-system help >/dev/null 2>&1 ||
+        { echo "error: the new kiwi-system does not start" >&2; return 1; }
 
     mkdir -p "$SYS_CONF" "$SYS_DATA/repos"
     chmod 755 "$SYS_DATA" "$SYS_DATA/repos"
     printf '%s\n' "$mode" > "$SYS_CONF/mode"; chmod 644 "$SYS_CONF/mode"
     seed_list "$SYS_CONF/apps.list"     "kiwi system apps — installed as root; options: branch=<b> ref=<tag>"
-    seed_list "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
-    list_has "$SYS_CONF/catalogs.list" "$DEFAULT_CATALOG" || echo "$DEFAULT_CATALOG" >> "$SYS_CONF/catalogs.list"
+    seed_catalogs "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
     pin_default_catalog "$SYS_CONF/signers"
     register_self "$SYS_CONF/apps.list" "$SYS_DATA/repos"
     # what your own kiwi reads about the system scope; a root part from before
@@ -674,10 +795,12 @@ root_install() {
         # Timer mode: one root unit, signed releases only — never more than the
         # passwordless helper would do. Shorter boot delay than the user timer,
         # so the root halves move first and the user halves follow (R1).
-        install -Dm644 "$SRC/data/systemd/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.service"
-        install -Dm644 "$SRC/data/systemd/kiwi-updater-root.timer" "$SYS_UNIT_DIR/kiwi-updater-root.timer"
-        systemctl daemon-reload 2>/dev/null || true
-        systemctl enable --now kiwi-updater-root.timer 2>/dev/null ||
+        # asking for timer mode switches the timer on; an update leaves it as it is
+        [[ -e $SYS_UNIT_DIR/kiwi-updater-root.timer && $SYSTEM_MODE != timer ]] && had_timer=1
+        put 644 "$SRC/data/systemd/kiwi-updater-root.service" "$SYS_UNIT_DIR/kiwi-updater-root.service"
+        put 644 "$SRC/data/systemd/kiwi-updater-root.timer" "$SYS_UNIT_DIR/kiwi-updater-root.timer"
+        activate
+        enable_timer "$had_timer" "$SYS_DATA/timer-wanted" kiwi-updater-root.timer ||
             say "note: could not enable kiwi-updater-root.timer (no systemd here?)"
         say "timer mode: root's own timer updates system halves to signed releases; anything else asks for a password"
         return 0
@@ -687,11 +810,10 @@ root_install() {
     # background wheel sessions run it without a password. That is the whole
     # auto-update path for system halves. (/etc/polkit-1/rules.d is writable
     # on ostree systems.)
-    install -Dm755 "$SRC/data/kiwi-system-update" /usr/local/libexec/kiwi-system-update
-    mkdir -p /etc/polkit-1/rules.d
-    sed "s/isInGroup(\"wheel\")/isInGroup(\"$grp\")/" "$SRC/data/polkit/50-kiwi-updater.rules" \
-        > /etc/polkit-1/rules.d/50-kiwi-updater.rules
-    chmod 644 /etc/polkit-1/rules.d/50-kiwi-updater.rules
+    put 755 "$SRC/data/kiwi-system-update" /usr/local/libexec/kiwi-system-update
+    put_text 644 /etc/polkit-1/rules.d/50-kiwi-updater.rules \
+        < <(sed "s/isInGroup(\"wheel\")/isInGroup(\"$grp\")/" "$SRC/data/polkit/50-kiwi-updater.rules")
+    activate
     systemctl reload polkit 2>/dev/null || systemctl restart polkit 2>/dev/null || true
     say "system halves update from your own timer, without a password (members of '$grp')"
 }
@@ -709,14 +831,7 @@ root_uninstall() {
           /usr/local/share/bash-completion/completions/kiwi
 
     if (( PURGE )); then
-        local other=() d
-        for d in "$SYS_DATA"/repos/*/; do
-            [[ -f "$d/.kiwi-installed" && "$(basename "$d")" != "kiwi-updater" ]] && other+=("$(basename "$d")")
-        done
-        if [[ ${#other[@]} -gt 0 ]]; then
-            say "WARNING: these system apps stay installed but lose their updater: ${other[*]}"
-            say "         (uninstall them first with 'kiwi uninstall <name>' if you want them gone)"
-        fi
+        left_behind "$SYS_DATA/repos"
         say "purging $SYS_CONF and $SYS_DATA"
         rm -rf "$SYS_CONF" "$SYS_DATA"
     else
@@ -741,7 +856,7 @@ esac
 if [[ $EUID -eq 0 && ${KIWI_SCOPE:-} == user ]]; then
     # root's own kiwi (installed for root) updating or removing itself: the
     # user part, in root's home, like anybody's
-    "user_$ACTION"
+    "user_$ACTION"; installed_ok
 elif [[ $EUID -eq 0 ]]; then
     # invoked as root (the system service, or the bootstrap below). Root
     # installs kiwi only from its own clone (M5); from anywhere else this
@@ -749,27 +864,27 @@ elif [[ $EUID -eq 0 ]]; then
     if [[ $ACTION != uninstall ]] && ! running_from_root_clone; then
         root_from_own_clone
     fi
-    "root_$ACTION"
+    "root_$ACTION"; installed_ok
     # kiwi for root as a user: after root's helper, the tool itself, from the
     # same root-owned clone. No polkit helper is needed for it (manual mode is
     # enough): root runs its program without being asked.
     if (( FOR_ROOT )) && [[ $ACTION == install ]]; then
         say "installing kiwi for root, in $HOME/.local"
-        user_install
+        user_install; installed_ok
         say "root uses kiwi like any user: kiwi list, kiwi install <app>"
         case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *)
             say "  /usr/local/bin/kiwi starts it, so it works without ~/.local/bin on root's PATH" ;;
         esac
     fi
 elif (( WITH_SYSTEM )) && [[ $ACTION == install ]]; then
-    user_install
+    user_install; installed_ok      # done, whatever becomes of the root part below
     # Bootstrap: the ONLY path that runs this script as root, because no
     # root-owned copy exists yet that could do it instead. Password-gated, and
     # documented as the exception in the README.
     say "setting up the system scope (root)"
     as_root bash "$SELF" install ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE}
 else
-    "user_$ACTION"
+    "user_$ACTION"; installed_ok
     # Update and uninstall of the system half go through the root-owned copy —
     # never this file. Only when a person runs this script directly, though:
     # under kiwi (KIWI_SCOPE is set) kiwi-updater is a dual-scope app like any
@@ -779,6 +894,9 @@ else
     if [[ -z ${KIWI_SCOPE:-} && $ACTION != install ]] &&
        { (( WITH_SYSTEM )) || { [[ -t 0 ]] && system_present; }; }; then
         say "handling the system scope (root)"
-        "system_$ACTION" || true
+        "system_$ACTION" || {
+            echo "error: your part is done, the root part is not: its $ACTION failed or was cancelled (see above)" >&2
+            exit 1
+        }
     fi
 fi

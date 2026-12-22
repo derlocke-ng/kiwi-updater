@@ -119,6 +119,20 @@ check("update all: one unticked, only the others, and the button says so",
 u = Upd("alpha", "beta"); u._update_buttons()
 check("update all: none ticked, nothing to press", not u.btn_updateall.on)
 
+# ---- the size of a picture, from its header ----
+import base64, tempfile, os
+pics = {(3, 2): "/9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAACAAMDASIAAhEBAxEB/9k=",                    # JPEG
+        (5, 7): "UklGRgAAAABXRUJQVlA4WAoAAAAAAAAABAAABgAA"}                                    # WebP
+got = {}
+for want, data in pics.items():
+    with tempfile.NamedTemporaryFile(delete=False) as t:
+        t.write(base64.b64decode(data))
+    got[want] = main.image_size(t.name); os.unlink(t.name)
+with tempfile.NamedTemporaryFile(delete=False) as t:
+    t.write(b"\xff\xd8\xff\xe0\x00")
+torn = main.image_size(t.name); os.unlink(t.name)
+check("pictures: JPEG and WebP sizes, and a torn file has none", all(k == v for k, v in got.items()) and torn is None, )
+
 # ---- titles, activity ----
 check("titles from names", [main.title_from(n) for n in ("kiwi-updater", "kiwi-killswitch", "gnome-monitor", "kiwi-plugin-vpn", "syncman")]
       == ["Kiwi Apps", "Kiwi Kill Switch", "GNOME Monitor", "VPN", "Syncman"])

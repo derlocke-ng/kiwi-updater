@@ -31,6 +31,17 @@ now=$(date +%s)
 printf '%s\t%s\n' "$((now-90000))" "install	gnome-monitor	ok	0.3.2	you	" "$((now-7200))" "update	kiwi-fox	failed	1.0.0	timer	kiwi-fox: the update step failed" \
     "$((now-3600))" "uninstall	old-tool	ok	1.0	you	" > "$HOME/.local/share/kiwi-updater/activity"
 echo ask > "$t/deps"
+mkdir "$t/shots"
+python3 - "$t" <<'PNG'
+import struct, sys, zlib
+def png(path, w, h, rgb):
+    raw = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+png(sys.argv[1] + "/shots/one.png", 800, 500, (90, 150, 220)); png(sys.argv[1] + "/shots/two.png", 800, 500, (220, 150, 90))
+png(sys.argv[1] + "/out.png", 80, 50, (0, 0, 0))
+PNG
 cat > "$t/bin/kiwi" <<SH
 #!/usr/bin/env bash
 echo "\$*" >> "$t/calls"
@@ -41,6 +52,7 @@ case "\$*" in
                               printf 'Kiwi catalog\thttps://k.test/a/kiwi-catalog.git\t4\tKiwi Network apps\n' ;;
     "config auto-deps")       [[ ! -e "$t/depsfail" ]] || exit 1; cat "$t/deps" ;;
     "config auto-deps "*)     exit 1 ;;
+    "info --porcelain -- gnome-monitor") printf 'repo_dir=%s\nscreenshots=one.png two.png ../out.png\n' "$t/shots" ;;
     "info --porcelain"*)      printf 'depends_installs_system=\ntarget_user=%s\ntarget_ref_user=v0.4.3\ntarget_system=%s\ntarget_ref_system=v0.4.3\n' $A $B ;;
 esac
 SH
@@ -156,6 +168,12 @@ def go(app):
           all(x in side for x in ("GNOME Monitor", "Kiwi Kill Switch", "Installed", "Available", "Updates | 2")), side)
     check("the first app is open", win.shown == "gnome-monitor" and win.side.get_selected_row().key == "gnome-monitor", win.shown)
 
+    spin(lambda: win.page.shots.get_visible(), 4); spin(most=0.5)
+    car = win.page.shots.get_first_child()
+    check("its pictures are on the page, none from outside its folder", car is not None and car.get_n_pages() == 2
+          and win.page.shots.get_mapped(), car and car.get_n_pages())
+    shot("0-pictures")
+
     # an app with add-ons, as in the design
     win.open_app("kiwi-proxy"); spin(most=1.0)
     text = page_text(win)
@@ -194,6 +212,30 @@ def go(app):
     check("no match says so and offers to clear", win.none.get_visible() and win.none_text.get_label() == "No results")
     win.none_btn.emit("clicked"); spin(most=0.4)
     check("and clears", len(listed(win)) == 7)
+
+    # category and order, beside the search
+    menu = win.filter_btn.get_menu_model().get_item_link(0, "section")
+    items = [menu.get_item_attribute_value(i, "label", None).get_string() for i in range(menu.get_n_items())]
+    check("the categories, one 'Security', add-ons not counted",
+          items == ["All  (5)", "Desktop  (1)", "Files  (1)", "Network  (1)", "Security  (2)"], items)
+    win.set_category("security"); spin(most=0.4)
+    check("a category shows its apps, and stays in sight", listed(win) == ["kiwi-fox", "kiwi-killswitch"]
+          and win.cat_btn.get_visible() and win.cat_btn.get_label().startswith("Security"), listed(win))
+    shot("4-category")
+    win.search.set_text("tor"); spin(most=0.4)
+    check("together with the search", listed(win) == [] and win.none_btn.get_label() == "Show All", listed(win))
+    win.none_btn.emit("clicked"); spin(most=0.4)
+    check("Show All takes both off", len(listed(win)) == 7 and not win.cat_btn.get_visible(), listed(win))
+    sort = win.lookup_action("sort")
+    sort.activate(GLib.Variant("s", "category")); spin(most=0.4)
+    side = [l.get_text() for l in labels(win.side) if l.has_css_class("kiwi-label")]
+    check("by category: one section each", side == ["Desktop", "Files", "Network", "Security"]
+          and listed(win)[2:] == ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"], (side, listed(win)))
+    shot("4-by-category")
+    sort.activate(GLib.Variant("s", "name")); spin(most=0.4)
+    check("by name", listed(win)[2:] == ["gnome-monitor", "kiwi-fox", "kiwi-killswitch", "kiwi-proxy", "syncman"], listed(win))
+    check("the order is kept for the next time", win.settings["sort"] == "name")
+    sort.activate(GLib.Variant("s", "state")); spin(most=0.3)
 
     # updates: what is ticked is what is updated
     win.show_updates(); spin(most=0.6)

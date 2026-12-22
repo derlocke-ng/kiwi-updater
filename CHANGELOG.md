@@ -10,8 +10,10 @@ history actually lives.
 - The list of apps is on the left, with the search above it; the app you
   choose is on the right. Before, apps were cards, and everything about one
   was in a dialog.
+- The button next to the search picks a category and the order.
 - Add-ons are on the page of the app they belong to: Tor, VPN, Mysterium and
   9Proxy under Kiwi Proxy. The search finds them and leads there.
+- An app's pictures are on its page, not folded away.
 - Install asks in place: what, from whom, which version, for whom.
 - **Updates** is a page. Tick what to update; what could not be checked, is
   not complete or is pinned is listed below.

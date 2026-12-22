@@ -137,6 +137,10 @@ add-ons.
 
 ![Kiwi Apps with Kiwi Proxy open: the list of apps on the left, its providers with an Install button each on the right](images/kiwi-apps.png)
 
+The button next to the search shows only one **category**, or changes the
+**order**: installed first, by name, or by category with a section for each.
+The chosen category stays above the list; a click takes it off.
+
 **Add-ons**, such as the providers of Kiwi Proxy, are on the page of the app
 they belong to, not in the list. The search finds them too, and leads to that
 page with the add-on marked. **Installed** next to an add-on offers to remove
@@ -148,8 +152,9 @@ root gets a dialog that says why and names the release and its commit.
 
 ![The question before an add-on is installed, below its row](images/kiwi-apps-question.png)
 
+Pictures of the app follow, if it has some; a click shows them full size.
 **App details**, at the end of the page, unfolds the rest: license and
-signature, screenshots, what the app installs inside and outside your home
+signature, what the app installs inside and outside your home
 directory, what it needs, its installer, what an update changes, the README,
 and the field that pins it to a version.
 

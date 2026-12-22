@@ -58,7 +58,7 @@ from ..kit.settings import Store  # noqa: E402
 # (icon, output pane). They are in ~/.config/kiwi-updater/settings.json.
 # kiwi's settings (auto-deps) stay with kiwi, read and written through
 # `kiwi config`.
-DEFAULTS = {"refresh_minutes": 0}
+DEFAULTS = {"refresh_minutes": 0, "sort": "state"}
 
 # Adw.ActionRow titles and subtitles, and Adw.PreferencesGroup descriptions,
 # are Pango markup by default. Every one of these strings comes out of an app's
@@ -194,6 +194,7 @@ CSS = b"""
 .kiwi-label { font-size: .86em; font-weight: 700; opacity: .72; margin: 14px 10px 5px 10px; }
 .kiwi-count { border-radius: 999px; padding: 0 8px; font-size: .82em; font-weight: 700;
               background: alpha(@accent_bg_color, .30); color: @accent_color; }
+button.pill-small { border-radius: 999px; padding: 2px 12px; min-height: 24px; }
 .kiwi-dot { border-radius: 999px; min-width: 8px; min-height: 8px; background: @accent_color; }
 
 /* an app's page */
@@ -455,6 +456,38 @@ SHOT_MAX_BYTES = 4 * 1024 * 1024
 SHOT_MAX_PX = 4096
 
 
+def image_size(path):
+    """(width, height) of a PNG, JPEG or WebP from its first bytes, or None.
+    Read here, before any decoder sees the file: gdk-pixbuf starts a sandboxed
+    loader even to ask, and says nothing where that cannot run."""
+    with open(path, "rb") as f:
+        head = f.read(30)
+        if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+            return struct.unpack(">II", head[16:24])
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            kind = head[12:16]
+            if kind == b"VP8X":
+                return (1 + int.from_bytes(head[24:27], "little"), 1 + int.from_bytes(head[27:30], "little"))
+            if kind == b"VP8 ":
+                w, h = struct.unpack("<HH", head[26:30])
+                return w & 0x3FFF, h & 0x3FFF
+            if kind == b"VP8L":
+                bits = int.from_bytes(head[21:25], "little")
+                return 1 + (bits & 0x3FFF), 1 + (bits >> 14 & 0x3FFF)
+            return None
+        if head[:2] != b"\xff\xd8":
+            return None
+        f.seek(2)
+        while True:                             # JPEG: segment by segment to the frame header
+            mark = f.read(4)
+            if len(mark) < 4 or mark[0] != 0xFF:
+                return None
+            if 0xC0 <= mark[1] <= 0xCF and mark[1] not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">xHH", f.read(5))
+                return w, h
+            f.seek(max(0, struct.unpack(">H", mark[2:])[0] - 2), 1)
+
+
 def shot_file(repo_dir, rel):
     p = repo_path(repo_dir, rel)
     if not p or not p.lower().endswith(SHOT_TYPES) or not os.path.isfile(p):
@@ -462,10 +495,13 @@ def shot_file(repo_dir, rel):
     try:
         if os.path.getsize(p) > SHOT_MAX_BYTES:
             return None
-        fmt, w, h = GdkPixbuf.Pixbuf.get_file_info(p)
-    except (OSError, GLib.Error, TypeError, ValueError):
+        size = image_size(p)
+    except (OSError, struct.error):
         return None
-    if fmt is None or not (0 < w <= SHOT_MAX_PX and 0 < h <= SHOT_MAX_PX):
+    if size is None:
+        return None
+    w, h = size
+    if not (0 < w <= SHOT_MAX_PX and 0 < h <= SHOT_MAX_PX):
         return None
     return p
 
@@ -739,6 +775,12 @@ def when_text(then, now=None):
     if t[:3] == time.localtime(now - 86400)[:3]:
         return "Yesterday, " + clock
     return time.strftime("%-d %b" if t.tm_year == n.tm_year else "%-d %b %Y", t) + ", " + clock
+
+
+def category_label(raw):
+    """A category as it is shown: its first letter upper case, spaces tidied."""
+    t = " ".join((raw or "").split())
+    return t[:1].upper() + t[1:] or "Other"
 
 
 def update_label(ticked, total):
@@ -1115,10 +1157,12 @@ class AppPage(Gtk.Box):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, valign=Gtk.Align.START,
                       margin_top=24, margin_bottom=28, margin_start=20, margin_end=20)
         self.top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=17)
+        self.shots = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, visible=False)
         self.more = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, margin_top=14)
         self.details = Gtk.Expander(child=self.more)
         self.details.set_label_widget(label("App details", "kiwi-name"))
         box.append(self.top)
+        box.append(self.shots)
         box.append(Gtk.Separator())
         box.append(self.details)
         self.append(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
@@ -1272,6 +1316,29 @@ class AppPage(Gtk.Box):
         buttons.append((verb, "destructive-action" if removing else "suggested-action", go))
         return review_box(q, facts, note, buttons, top)
 
+    def _show_shots(self, paths):
+        """The app's own pictures, below its add-ons; each opens full size."""
+        while (c := self.shots.get_first_child()) is not None:
+            self.shots.remove(c)
+        self.shots.set_visible(bool(paths))
+        if not paths:
+            return
+        car = Adw.Carousel(allow_scroll_wheel=False, spacing=14)
+        car.set_size_request(-1, 200 if self.win.narrow else 340)
+        for i, p in enumerate(paths):
+            pic = picture_async(p)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_can_shrink(True)
+            pic.add_css_class("kiwi-shot")
+            btn = Gtk.Button(child=pic, tooltip_text="Open full size")
+            btn.add_css_class("flat")
+            btn.add_css_class("kiwi-shot-btn")
+            btn.connect("clicked", lambda _b, idx=i: ShotDialog(paths, idx).present(self.win))
+            car.append(btn)
+        self.shots.append(car)
+        if len(paths) > 1:
+            self.shots.append(Adw.CarouselIndicatorDots(carousel=car))
+
     def _show_open(self):
         there = self._launcher is not None and self.app.is_installed
         self.open_btn.set_visible(there)
@@ -1388,26 +1455,7 @@ class AppPage(Gtk.Box):
         rd = info.get("repo_dir", "")
 
         shots = [shot_file(rd, p) for p in info.get("screenshots", "").split()]
-        shots = [p for p in shots if p]
-        if shots:
-            # spacing, so two screenshots stop touching; and each one opens a
-            # viewer, because a 320px-tall thumbnail of a screenshot is not
-            # something you can read
-            car = Adw.Carousel(allow_scroll_wheel=False, spacing=14)
-            car.set_size_request(-1, 320)
-            for i, p in enumerate(shots):
-                pic = picture_async(p)
-                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
-                pic.add_css_class("kiwi-shot")
-                btn = Gtk.Button(child=pic, tooltip_text="Open full size")
-                btn.add_css_class("flat")
-                btn.add_css_class("kiwi-shot-btn")
-                btn.connect("clicked",
-                            lambda _b, idx=i: ShotDialog(shots, idx).present(self.win))
-                car.append(btn)
-            self.more.append(car)
-            if len(shots) > 1:
-                self.more.append(Adw.CarouselIndicatorDots(carousel=car))
+        self._show_shots([p for p in shots if p])
 
         facts = Adw.PreferencesGroup(title="About")
         got = False
@@ -1873,6 +1921,7 @@ class Window(Adw.ApplicationWindow):
         self._names = {}         # app name -> App, of the last listing
         self._asking = set()     # apps whose root dialog is being prepared
         self._skipped = set()    # updates the user unticked
+        self.category = ""       # show only this one ("": all)
         self._last_check = 0     # when every source was last asked
         self.shown = None        # what is on the right: an app's name, "updates:" or "activity:"
         self.page = None         # its widget, for an app
@@ -1949,6 +1998,26 @@ class Window(Adw.ApplicationWindow):
                                       margin_top=14, margin_bottom=4, margin_start=10, margin_end=10)
         self.search.connect("search-changed", lambda *_: self._fill_side())
         self.search.connect("activate", lambda *_: self._open_first())
+        # which category, and in which order: a menu beside the search
+        sort = self.settings["sort"] if self.settings["sort"] in dict(self.SORTS) else "state"
+        for name, value, changed in (("category", "", self._on_category), ("sort", sort, self._on_sort)):
+            act = Gio.SimpleAction.new_stateful(name, GLib.VariantType.new("s"), GLib.Variant("s", value))
+            act.connect("activate", lambda a, v, c=changed: (a.set_state(v), c(v.get_string())))
+            self.add_action(act)
+        self.sort = sort
+        self.search.set_margin_end(0)
+        self.filter_btn = Gtk.MenuButton(icon_name=ui_icon("view-sort-descending-symbolic", "view-sort-descending",
+                                                           "view-more-symbolic"),
+                                         tooltip_text="Category and Order", valign=Gtk.Align.END, margin_end=10,
+                                         margin_bottom=4)
+        self.filter_btn.add_css_class("flat")
+        self._cats = None
+        # the chosen category stays in sight, and one click takes it off
+        self.cat_btn = Gtk.Button(visible=False, halign=Gtk.Align.START, margin_start=10, margin_top=6,
+                                  tooltip_text="Show All Categories")
+        self.cat_btn.add_css_class("kiwi-tint")
+        self.cat_btn.add_css_class("pill-small")
+        self.cat_btn.connect("clicked", lambda *_: self.set_category(""))
         self.side = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_start=10, margin_end=10,
                                 margin_bottom=12)
         self.side.connect("row-activated", lambda _l, r: self._open_row(r))
@@ -1959,7 +2028,7 @@ class Window(Adw.ApplicationWindow):
         self.none_text = label("", "kiwi-sub", wrap=True)
         self.none.append(self.none_text)
         self.none_btn = Gtk.Button(halign=Gtk.Align.START)
-        self.none_btn.connect("clicked", lambda *_: self.search.set_text("") if self.search.get_text()
+        self.none_btn.connect("clicked", lambda *_: self._clear() if self.search.get_text() or self.category
                               else self.open_sources())
         self.none.append(self.none_btn)
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -1967,9 +2036,58 @@ class Window(Adw.ApplicationWindow):
         inner.append(self.none)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.add_css_class("kiwi-side")
-        box.append(self.search)
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        line.append(self.search)
+        line.append(self.filter_btn)
+        box.append(line)
+        box.append(self.cat_btn)
         box.append(Gtk.ScrolledWindow(child=inner, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True))
         return box
+
+    SORTS = (("state", "Installed First"), ("name", "By Name"), ("category", "By Category"))
+
+    def set_category(self, value):
+        self.lookup_action("category").activate(GLib.Variant("s", value))
+
+    def _on_category(self, value):
+        self.category = value
+        self._fill_side()
+
+    def _on_sort(self, value):
+        self.sort = value
+        self.settings.set("sort", value)
+        self._fill_side()
+
+    def _fill_filter(self):
+        """The menu's categories: those of the apps there are, with their number."""
+        count, name = {}, {}
+        for a in self._all():
+            if self.host_of(a) is None:
+                count[a.category] = count.get(a.category, 0) + 1
+                name.setdefault(a.category, category_label(a["category"]))
+        if self.category and self.category not in count and self._last_check:
+            self.lookup_action("category").set_state(GLib.Variant("s", ""))
+            self.category = ""          # its last app is gone: nobody could see why the list is empty
+        self.cat_btn.set_label("%s  ✕" % name.get(self.category, ""))
+        self.cat_btn.set_visible(bool(self.category))
+        cats = sorted(((name[c], c, n) for c, n in count.items() if c), key=lambda x: x[0].casefold())
+        if cats == self._cats:
+            return
+        self._cats = cats
+        menu, first, order = Gio.Menu(), Gio.Menu(), Gio.Menu()
+
+        def add(to, text, action, value):
+            item = Gio.MenuItem.new(text, None)
+            item.set_action_and_target_value("win." + action, GLib.Variant("s", value))
+            to.append_item(item)
+        add(first, "All  (%d)" % sum(count.values()), "category", "")
+        for text, c, n in cats:
+            add(first, "%s  (%d)" % (text, n), "category", c)
+        for value, text in self.SORTS:
+            add(order, text, "sort", value)
+        menu.append_section("Category", first)
+        menu.append_section("Order", order)
+        self.filter_btn.set_menu_model(menu)
 
     @staticmethod
     def _side_header(row, before):
@@ -1981,19 +2099,28 @@ class Window(Adw.ApplicationWindow):
     def _side_items(self):
         """What the list shows: [(section, key, app, add-on's host)]."""
         term = self.search.get_text()
-        apps = [a for a in self._all() if self.host_of(a) is None and a.matches(term)]
+        def wanted(a):
+            return not self.category or a.category == self.category
+        apps = [a for a in self._all() if self.host_of(a) is None and a.matches(term) and wanted(a)]
+        if self.sort == "category":
+            apps.sort(key=lambda a: category_label(a["category"]).casefold())
+        elif self.sort == "state":
+            apps.sort(key=lambda a: not a.is_installed)
+
+        def section(a):
+            return {"category": category_label(a["category"]), "name": "Apps"}.get(
+                self.sort, "Installed" if a.is_installed else "Available")
+        found = [(section(a), a["name"], a, None) for a in apps]
         if not words(term):
-            out = [("", "updates:", None, None), ("", "activity:", None, None)]
-            out += [("Installed", a["name"], a, None) for a in apps if a.is_installed]
-            return out + [("Available", a["name"], a, None) for a in apps if not a.is_installed]
+            return ([] if self.category else [("", "updates:", None, None), ("", "activity:", None, None)]) + found
         adds = [("Add-ons", a["name"], a, self.host_of(a)) for a in self._all()
-                if self.host_of(a) is not None and a.matches(term)]
-        found = [("Apps", a["name"], a, None) for a in apps]
+                if self.host_of(a) is not None and a.matches(term) and wanted(self.host_of(a))]
         # the add-on somebody typed the name of comes first
         exact = any(words(a.title) == words(term) for _s, _k, a, _h in adds)
         return adds + found if exact else found + adds
 
     def _fill_side(self):
+        self._fill_filter()
         items = self._side_items()
         ups = len(self._updates())
         # built again only when it would look different
@@ -2009,7 +2136,7 @@ class Window(Adw.ApplicationWindow):
         self.none.set_visible(not any(a for _s, _k, a, _h in items))
         self.none_text.set_label("No results" if term else "Reading the list…" if self.refreshing and not self._last_check else
                                  "No apps yet. Apps come from catalogs, and nothing shows up until you add one.")
-        self.none_btn.set_label("Clear Search" if term else "Add a Source")
+        self.none_btn.set_label("Show All" if term or self.category else "Add a Source")
         self.none_btn.set_visible(bool(term) or bool(self._last_check))
         self._select()
 
@@ -2072,6 +2199,10 @@ class Window(Adw.ApplicationWindow):
         rows = [r for r in self._rows() if not r.key.endswith(":")]
         if words(self.search.get_text()) and rows:
             self._open_row(rows[0])
+
+    def _clear(self):
+        self.search.set_text("")
+        self.set_category("")
 
     def _focus_search(self):
         self.split.set_show_content(False)

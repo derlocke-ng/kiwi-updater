@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.3.0 — unreleased
+## 3.3.0 — 2026-12-22
 
 **An update that fails leaves the old version working.**
 

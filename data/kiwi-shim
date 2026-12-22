@@ -22,6 +22,6 @@ if [[ $EUID -eq 0 && -x /root/.local/bin/kiwi ]]; then
     for a in "$@"; do
         case "$a" in --system|--signed-only) own=0 ;; --) break ;; esac
     done
-    (( own )) && exec env HOME=/root /root/.local/bin/kiwi "$@"
+    (( own )) && exec env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME=/root /root/.local/bin/kiwi "$@"
 fi
 exec /usr/local/libexec/kiwi-system "$@"

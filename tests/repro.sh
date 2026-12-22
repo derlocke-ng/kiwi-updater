@@ -1082,7 +1082,7 @@ t_P36() { # root follows a local path only if root owns it, all the way up — c
     # whatever its owner put there, on the next passwordless update.
     mkapp a localapp "system"                      # $GITROOT/a is owned by the test user
     mkcat c rootcat $GITROOT/a/localapp.git
-    kr catalog add --system $GITROOT/c/rootcat.git >/dev/null 2>&1
+    kr catalog add --system https://kiwi.test/c/rootcat.git >/dev/null 2>&1
     local userowned rootowned
     userowned="$(kr list --porcelain 2>/dev/null | cut -f1)"
     # root-owned all the way up (H1), at the same path the catalog names
@@ -1091,7 +1091,7 @@ t_P36() { # root follows a local path only if root owns it, all the way up — c
     chown $T $GITROOT; chown -R $T $GITROOT/a
     # D1 (FIXPLAN-2.4): the system list gets the same rule. Anyone who can
     # write the repo could otherwise have root run it, without a password.
-    kr catalog remove --system $GITROOT/c/rootcat.git >/dev/null 2>&1
+    kr catalog remove --system https://kiwi.test/c/rootcat.git >/dev/null 2>&1
     mkdir -p /etc/kiwi-updater; echo "$GITROOT/a/localapp.git" > /etc/kiwi-updater/apps.list
     local listuser listroot
     listuser="$(kr list --porcelain --no-sync 2>/dev/null | cut -f1)"
@@ -2713,12 +2713,96 @@ t_CP1() { # both scopes from a signed copy on this machine, without a network (a
 }
 
 
+t_SR1() { # a local catalog root does not own is not root's (review "2026-12-20", 1)
+    local r=() rc; mkapp a sr1 system; mkcat c sr1cat $GITROOT/a/sr1.git
+    kr catalog add $GITROOT/c/sr1cat.git >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 ]] && ! grep -qs sr1cat /etc/kiwi-updater/catalogs.list && r+=("add=refused") || r+=("add=TAKEN")
+    mkdir -p /etc/kiwi-updater; echo $GITROOT/c/sr1cat.git > /etc/kiwi-updater/catalogs.list
+    kr sync >/dev/null 2>&1; [[ ! -e /var/lib/kiwi-updater/catalogs/sr1cat ]] && r+=("listed=ignored") || r+=("listed=CLONED")
+    grep -q 'ignores the catalog.*sr1cat' <<<"$(kr doctor 2>&1)" && r+=("doctor=says") || r+=("doctor=silent")
+    mkdir -p $ROOTGIT; cp -r $GITROOT/c/sr1cat.git $ROOTGIT/; chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT; : > /etc/kiwi-updater/catalogs.list
+    kr catalog add $ROOTGIT/sr1cat.git >/dev/null 2>&1; [[ -d /var/lib/kiwi-updater/catalogs/sr1cat ]] && r+=("roots-own=ok") || r+=("roots-own=REFUSED")
+    f() { [[ "${r[*]}" == "add=refused listed=ignored doctor=says roots-own=ok" ]]; }
+    check SR1 "${r[*]}" f
+}
+
+t_SR2() { # root's own kiwi reads no lists the caller's environment names (same, 2)
+    local r=() x=/tmp/kt-sr2; mkdir -p $x/kiwi-updater /root/.local/bin
+    mkapp a sr2 user 'echo ran >> /tmp/kt-sr2.log'; echo $GITROOT/a/sr2.git > $x/kiwi-updater/apps.list; chown -R $T $x
+    cp $K /root/.local/bin/kiwi; chmod 755 /root/.local/bin/kiwi; rootkiwi
+    env -i HOME=/root XDG_CONFIG_HOME=$x XDG_DATA_HOME=$x/data PATH=$STUBS:/usr/sbin:/usr/bin:/bin /root/.local/bin/kiwi install sr2 </dev/null >/dev/null 2>&1
+    [[ ! -e /tmp/kt-sr2.log ]] && r+=("kiwi=ignores") || r+=("kiwi=RAN")
+    env -i HOME=$TH XDG_CONFIG_HOME=$x XDG_DATA_HOME=$x/data PATH=$STUBS:/usr/sbin:/usr/bin:/bin /usr/local/bin/kiwi install sr2 </dev/null >/dev/null 2>&1
+    [[ ! -e /tmp/kt-sr2.log ]] && r+=("sudo-kiwi=ignores") || r+=("sudo-kiwi=RAN")
+    # shellcheck disable=SC1090,SC2034
+    ( export HOME=$TH XDG_CONFIG_HOME=$x XDG_DATA_HOME=$x/data; source <(sed -n '/^if \[\[ \$EUID -eq 0 \]\]; then$/,/^SYS_BIN=/p' $W/install.sh | sed -n '1,/^SYS_BIN=/p')
+      [[ ${USER_CONF:-} == /root/.config/kiwi-updater && $USER_DATA == /root/.local/share/kiwi-updater ]] ) 2>/dev/null && r+=("installer=root's-home") || r+=("installer=CALLER'S")
+    rm -rf /root/.local/bin/kiwi /root/.local/share/kiwi-updater
+    f() { [[ "${r[*]}" == "kiwi=ignores sudo-kiwi=ignores installer=root's-home" ]]; }
+    check SR2 "${r[*]}" f
+}
+
+t_SR3() { # nothing of a release that was not shown runs, its dependencies included (same, 3)
+    local r=() v1 d1 o rc u=https://kiwi.test/a
+    mkapp a sr3dep system 'echo dep >> /tmp/kt-sr3.log'; mkapp a sr3 system 'echo app >> /tmp/kt-sr3.log'
+    v1="$(git -C /tmp/kt-work-a-sr3 rev-parse 'v1.0.0^{commit}')"
+    mkdir -p /etc/kiwi-updater; printf '%s\n' $u/sr3.git $u/sr3dep.git > /etc/kiwi-updater/apps.list
+    ( cd /tmp/kt-work-a-sr3 && echo DEPENDS=sr3dep >> kiwi.manifest ); release a sr3 v1.1.0
+    kr install --expect "sr3:system=$v1" sr3 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e /tmp/kt-sr3.log ]] && r+=("new-dependency=not-run") || r+=("new-dependency=RAN")
+    # the dependency's own commit is part of what is shown
+    o="$(ku info --porcelain sr3 2>/dev/null)"; d1="$(git -C /tmp/kt-work-a-sr3dep rev-parse 'v1.0.0^{commit}')"
+    grep -qx "depends_target_system=sr3dep=$d1" <<<"$o" && r+=("dependency=named") || r+=("dependency=not-named")
+    release a sr3dep v1.1.0
+    kr install --expect "sr3:system=$(sed -n 's/^target_system=//p' <<<"$o")" --expect "sr3dep:system=$d1" sr3 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e /tmp/kt-sr3.log ]] && r+=("changed-dependency=not-run") || r+=("changed-dependency=RAN")
+    f() { [[ "${r[*]}" == "new-dependency=not-run dependency=named changed-dependency=not-run" ]]; }
+    check SR3 "${r[*]}" f
+}
+
+t_SR4() { # a refused release is not left checked out, and group-writable is not root-only (same, 4)
+    local r=() rc c=/var/lib/kiwi-updater/repos/kiwi-updater s=$ROOTGIT/kiwi-updater.git w=/tmp/kt-sr4
+    rm -rf $w; cp -r $W $w; mkdir -p $ROOTGIT /etc/kiwi-updater
+    ( cd $w && git init -q && git add -A && git commit -qm base && echo x > MAINFILE && git add -A && git commit -qm main && echo y > TAGFILE && git add -A && git commit -qm t &&
+      git -c gpg.format=ssh -c user.signingkey=$KEYB tag -s v9.0.0 -m v9.0.0 && git reset -q --hard HEAD~1 && git clone -q --bare . $s )
+    chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT
+    echo $s > /etc/kiwi-updater/self-url; echo "t namespaces=\"git\" $(cut -d' ' -f1,2 $KEYA.pub)" > /etc/kiwi-updater/self-signers; chmod -R go-w /etc/kiwi-updater
+    env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $w/install.sh install --with-system=manual >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $c/TAGFILE && ! -e $c/install.sh ]] && r+=("root=nothing-left") || r+=("root=LEFT(rc$rc)")
+    # get-kiwi.sh, for the canonical repository with this fixture behind it
+    sed -e "s|^CANONICAL_REPO=.*|CANONICAL_REPO=$s|" $W/get-kiwi.sh > /tmp/kt-sr4-get.sh; chmod 644 /tmp/kt-sr4-get.sh; chmod 777 /tmp
+    runuser -u $T -- env -i HOME=$TH PATH=$STUBS:/usr/bin:/bin bash /tmp/kt-sr4-get.sh --minimal </dev/null >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $(urepo kiwi-updater)/TAGFILE ]] && r+=("get-kiwi=nothing-left") || r+=("get-kiwi=LEFT(rc$rc)")
+    rm -rf $c; mkdir -p $c; touch $c/x; chmod 775 $c/x
+    # shellcheck disable=SC1090,SC2034
+    ( ROOT_CLONE=$c SRC=$c; source <(sed -n '/^root_owned_chain() {/,/^}/p; /^running_from_root_clone() {/,/^}/p' $W/install.sh); running_from_root_clone ) && r+=("group-writable=TRUSTED") || r+=("group-writable=refused")
+    f() { [[ "${r[*]}" == "root=nothing-left get-kiwi=nothing-left group-writable=refused" ]]; }
+    check SR4 "${r[*]}" f
+}
+
+t_SR5() { # the same review's smaller faults: catalogs twice, control characters, the admin group, one version twice
+    local r=() o w=/tmp/kt-sr5
+    mkapp a sr5 user; mkcat c sr5cat "$GITROOT/a/sr5.git ref=v1.0.0"$'\e'"[31mX"
+    ku catalog add $GITROOT/c/sr5cat.git >/dev/null 2>&1; mkdir -p /etc/kiwi-updater; echo $GITROOT/c/sr5cat > /etc/kiwi-updater/catalogs.list
+    [[ "$(ku catalog list --porcelain 2>/dev/null | grep -c .)" == 1 ]] && r+=("catalog=once") || r+=("catalog=twice")
+    { ku info sr5; ku info --porcelain sr5; ku install --dry-run sr5; ku list; } 2>/dev/null | LC_ALL=C grep -q $'\e\\[31m' && r+=("control=PRINTED") || r+=("control=gone")
+    cp /etc/group /tmp/kt-group; printf 'root:x:0:\nwheel:x:10:\nsudo:x:27:%s\n' $T > /etc/group
+    # shellcheck disable=SC1090
+    o="$( source <(sed -n '/^admin_group() {/,/^}/p' $W/install.sh); admin_group )"; cat /tmp/kt-group > /etc/group; r+=("admins=$o")
+    mkdir -p $w; ( cd $w && git init -q && mkdir .github && echo "t namespaces=\"git\" $(cut -d' ' -f1,2 $KEYA.pub)" > .github/allowed_signers &&
+      printf 'NAME=x\nVERSION=1.2.0\n' > kiwi.manifest && git add -A && git commit -qm x && git tag -a 1.2 -m 1.2 &&
+      git config gpg.format ssh && git config user.signingkey $KEYA && bash $W/bin/kiwi-release tag ) >/dev/null 2>&1 && r+=("same-version=TAGGED") || r+=("same-version=refused")
+    f() { [[ "${r[*]}" == "catalog=once control=gone admins=sudo same-version=refused" ]]; }
+    check SR5 "${r[*]}" f
+}
+
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 SR1 SR2 SR3 SR4 SR5; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

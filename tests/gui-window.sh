@@ -84,6 +84,15 @@ def texts(w, kind=Gtk.Label):
     return out
 
 
+def labels(w):
+    c = w.get_first_child()
+    while c:
+        if isinstance(c, Gtk.Label):
+            yield c
+        yield from labels(c)
+        c = c.get_next_sibling()
+
+
 def go(app):
     win = app.get_active_window()
     spin(lambda: win.store.get_n_items() == 4 and not win.refreshing)
@@ -148,9 +157,14 @@ def go(app):
 
     # the dialog before a root install names the release root will run
     win.run_action("install", ["kiwi-killswitch"])
+    win.run_action("install", ["kiwi-killswitch"])          # a double click
     spin(lambda: win.get_visible_dialog() is not None, 6); spin(most=0.5)
     dlg = win.get_visible_dialog()
     said = " ".join(texts(dlg)) if dlg else ""
+    asked = sum(c.startswith("info --porcelain") for c in open(T + "/calls").read().splitlines())
+    check("a double click asks once", asked == 1, asked)
+    win.toast("a & b"); spin(most=0.3)
+    check("a message with an & is shown", "a & b" in [l.get_text() for l in labels(win)])
     check("the root dialog names the release and its commit", "v0.4.3" in said and "b" * 12 in said, said[:300])
     shot("7-root")
     if dlg:

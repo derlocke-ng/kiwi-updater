@@ -94,6 +94,12 @@ from gi.repository import Adw
 sys.exit(0 if (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 5) else 1)' 2>/dev/null
 }
 
+# As root (kiwi for root), the environment does not say where root's files go:
+# under `sudo -E` the caller's HOME and XDG_* would name folders of the caller.
+if [[ $EUID -eq 0 ]]; then
+    HOME="$(getent passwd 0 2>/dev/null | cut -d: -f6)"; HOME="${HOME:-/root}"; export HOME
+    unset XDG_CONFIG_HOME XDG_DATA_HOME
+fi
 USER_BIN="$HOME/.local/bin"
 USER_APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 USER_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -198,7 +204,7 @@ ROOT_CLONE="$SYS_DATA/repos/kiwi-updater"
 # Is this script root's own clone, which only root can write?
 running_from_root_clone() {
     [[ "$(realpath "$SRC")" == "$(realpath -m "$ROOT_CLONE")" ]] && root_owned_chain "$SRC" &&
-        [[ -z "$(find "$SRC" \( ! -uid 0 -o -perm -0002 \) -print -quit 2>/dev/null)" ]]
+        [[ -z "$(find "$SRC" \( ! -uid 0 -o ! -type l -perm /022 \) -print -quit 2>/dev/null)" ]]
 }
 
 # The bootstrap runs THIS file as root from the user's checkout — the one
@@ -209,7 +215,8 @@ running_from_root_clone() {
 # and where it updates from. Now this copy only fetches kiwi's own source as
 # root, checks out its latest release, and hands over to the install.sh in it.
 root_from_own_clone() {
-    local url tag
+    local url tag fresh=0
+    [[ -d $ROOT_CLONE/.git ]] || fresh=1
     mkdir -p "$SYS_DATA/repos"; chmod 755 "$SYS_DATA" "$SYS_DATA/repos"
     if [[ -d $ROOT_CLONE/.git ]]; then
         # A clone made by an earlier bootstrap under umask 002 (see the top):
@@ -240,8 +247,10 @@ root_from_own_clone() {
         rgit clone --quiet -- "$url" "$ROOT_CLONE"
     fi
     tag="$(latest_release "$ROOT_CLONE")"
+    # Checked before it is checked out, and a clone made for a release that
+    # fails is not kept: a refused tree lay in root's folder, ready to run.
+    ( verify_own_release "$tag" ) || { (( ! fresh )) || rm -rf "$ROOT_CLONE"; exit 1; }
     [[ -z $tag ]] || rgit -C "$ROOT_CLONE" -c advice.detachedHead=false checkout --quiet "$tag"
-    verify_own_release "$tag"
     chmod -R a+rX "$ROOT_CLONE"
     say "installing the system scope from $url${tag:+ ($tag)} — not from $SRC"
     local pass=(); (( FOR_ROOT )) && pass+=(--for-root); (( CLI_ONLY )) && pass+=(--cli-only)
@@ -707,6 +716,12 @@ user_uninstall() {
 # sudo on Debian and Ubuntu, where a rule naming wheel matched nobody.
 admin_group() {
     local g
+    # one that somebody is in: Debian and Ubuntu use sudo, and an empty wheel
+    # beside it got the rule, which then applied to nobody
+    for g in wheel sudo admin; do
+        awk -F: -v g="$g" '$1 == g { n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] != "" && m[i] != "root") f = 1 }
+                           END { exit !f }' /etc/group 2>/dev/null && { echo "$g"; return 0; }
+    done
     for g in wheel sudo admin; do
         grep -q "^$g:" /etc/group 2>/dev/null && { echo "$g"; return 0; }
     done

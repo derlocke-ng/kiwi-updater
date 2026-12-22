@@ -283,7 +283,8 @@ kiwi also reads these environment variables. Root ignores all of them except
   `key=value` lines and tab-separated lines. `target_user=` and
   `target_system=` are the commits the two parts would be installed at,
   `target_ref_user=` and `target_ref_system=` their releases; a part the app
-  does not have is empty.
+  does not have is empty. `depends_target_system=` names the commits of the apps
+  that would be installed as root along with it (`name=commit`).
 - `--expect <app>:<user|system>=<commit>`, with `install` and `update`, runs
   that part's installer only if the release to install is that commit.
   Otherwise nothing runs and the command fails. It can be given several times.

@@ -71,6 +71,7 @@ by_version() {
     awk '{ k = $0; sub(/^v/, "", k); split(k, a, "."); printf "%d.%d.%d.%d %s\n", a[1], a[2], a[3], a[4], $0 }' |
         LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | cut -d' ' -f2
 }
+num() { local n="${1#v}"; while [[ $n == *.0 ]]; do n="${n%.0}"; done; printf '%s' "$n"; }
 latest_release() { # -> the newest release version, without the v
     git tag -l | grep -E "$RELEASE_RE" | by_version | tail -1 | sed 's/^v//' || true
 }
@@ -177,7 +178,9 @@ cmd_tag() {
     git fetch --quiet --tags origin 2>/dev/null || say "warning: could not fetch tags from origin"
     git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "$tag exists already — bump VERSION in kiwi.manifest"
     latest="$(latest_release)"
-    if [[ -n $latest && "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]]; then
+    # by their numbers: v1.2, 1.2 and 1.2.0 are one version, and one tag only
+    if [[ -n $latest ]] && [[ "$(num "$latest")" == "$(num "$version")" ||
+                              "$(printf '%s\n%s\n' "$latest" "$version" | by_version | tail -1)" != "$version" ]]; then
         die "$version is not newer than the newest release, $latest"
     fi
     if [[ -f tests/check-version.sh ]]; then

@@ -169,6 +169,10 @@ state_failed() {
 }
 
 # ---------- paths -----------------------------------------------------------
+# Root's own kiwi (installed for root) is a user's kiwi with root's rights, so
+# where its lists are is not for the environment to say either: with `sudo -E`
+# the caller's XDG_CONFIG_HOME pointed it at lists the caller can write.
+[[ $EUID -ne 0 ]] || unset XDG_CONFIG_HOME XDG_DATA_HOME KIWI_NET_TIMEOUT KIWI_FETCH_JOBS KIWI_DEP_STACK
 USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater"
 USER_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kiwi-updater"
 USER_LIST="$USER_CONFIG_DIR/apps.list"
@@ -338,7 +342,7 @@ catalog_urls() {
     [[ $SIDE -eq 0 ]] && files=("$SYS_CATALOGS") || files=("$USER_CATALOGS" "$SYS_CATALOGS")
     for f in "${files[@]}"; do
         [[ -r $f ]] && list_trusted "$f" && grep -Ev '^[[:space:]]*(#|$)' "$f" 2>/dev/null
-    done | sort -u
+    done | sort | awk '{ k = $1; sub(/\/$/, "", k); sub(/\.git$/, "", k); if (!seen[k]++) print }'
 }
 
 catalogs_unfetched() { # is any registered catalog still without a clone?
@@ -355,6 +359,10 @@ valid_catalog_urls() {
     while read -r u _; do
         [[ -z ${u:-} ]] && continue
         valid_url "$u" || { warn "ignoring unusable catalog url: '$u'"; continue; }
+        # root follows a local catalog under the same condition as a local app
+        # (H1): it says which repositories root installs from
+        [[ $SIDE -ne 0 ]] || root_usable "$u" || {
+            warn "ignoring a local catalog root does not own all the way up: '$u'"; continue; }
         printf '%s\n' "$u"
     done < <(catalog_urls)
 }
@@ -519,9 +527,9 @@ list_move() { # file old_url new_url: the entry keeps its options and its place
         read -r u rest <<<"$line" || true
         if [[ -n ${u:-} && $u != \#* && "$(norm_url "$u")" == "$want" ]]; then line="$3${rest:+ $rest}"; fi
         printf '%s\n' "$line"
-    done < "$1" > "$tmp"
+    done < "$1" > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$1" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$1"
+    mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 
 # old address -> new one, from the catalogs' was= options
@@ -673,6 +681,8 @@ meta_dir() { [[ $SIDE -eq 0 ]] && echo "$SYS_REPOS" || echo "$USER_REPOS"; }
 # file name as its "options", and anything keyed on the source saw nothing.
 entry_out() { # source url opts: one entry, under the address the app has now
     local to="${MV[$(norm_url "$2")]:-}"
+    # options are printed (pins, refs), and a catalog is somebody else's file
+    set -- "$1" "$2" "${3//[[:cntrl:]]/}"
     # a version or branch somebody chose is one of the old repository
     if [[ -n $to && " ${3:-} " != *" ref="* && " ${3:-} " != *" branch="* ]]; then
         printf '%s\t%s\t%s\n' "$1" "$to" "${3:-}"
@@ -903,6 +913,9 @@ meta_to_target() { # dir url opts   (a clone nothing is installed from)
             exec 8<>"$lf" || exit 0
             flock -s -n 8 || exit 0
             [[ -f "$1/.kiwi-installed" ]] && exit 0
+            # and one listing at a time per clone: two at once ran into each
+            # other's index.lock
+            exec 7>"$1/.git/kiwi-refresh.lock" && flock -w 30 7 || exit 0
             checkout_target "$1" "$sha" "$ref" 8>&- || {
                 git_net -C "$1" fetch --quiet --tags origin 2>/dev/null 8>&-
                 checkout_target "$1" "$sha" "$ref" 8>&-; } ||
@@ -1253,9 +1266,9 @@ list_drop() { # file url -> rewrite without that entry, atomically
         read -r u _ <<<"$line" || true
         [[ -n ${u:-} && $u != \#* && "$(norm_url "$u")" == "$want" ]] && continue
         printf '%s\n' "$line"
-    done < "$1" > "$tmp"
+    done < "$1" > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$1" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$1"
+    mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 
 # Set or clear ONE key=value option on the entry for <url>, keeping the rest of
@@ -1286,7 +1299,7 @@ list_set_opt() { # file url key value
     done < "$f" > "$tmp"
     (( found )) || [[ -z $val ]] || printf '%s %s=%s\n' "$url" "$key" "$val" >> "$tmp"
     chmod --reference="$f" "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$f"
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
 }
 
 # the options carried by the entry for <url>, empty when it has none or is absent
@@ -2206,6 +2219,9 @@ install_one() { # scope url opts
     fi
     local dir; dir="$(sync_repo "$scope" "$url" "$opts")" || return 1
     local want; want="$(local_head "$dir")"      # what sync_repo checked out: this is what gets installed
+    # before its dependencies and packages, which that release names, are
+    # installed: they were not shown either
+    if not_as_shown "$scope" "$url" "$want"; then back_to_recorded "$dir" "$before"; return 1; fi
 
     # The manifest is the authority on which scopes an app needs; this is only
     # a sanity check for a repo that changed its mind since it was listed.
@@ -2249,7 +2265,6 @@ install_one() { # scope url opts
     # set -e does not apply inside a function called on the left of ||, which is
     # exactly how dispatch calls this one. Check the step, or a failed installer
     # gets a marker, a success line and exit 0.
-    if not_as_shown "$scope" "$url" "$want"; then back_to_recorded "$dir" "$before"; return 1; fi
     RUN_GUI="$(effective_gui "$dir")"
     run_installer "$scope" "$dir" "$action" || {
         warn "$(app_name "$scope" "$url"): the $action step failed — not recording it as installed"
@@ -3584,6 +3599,14 @@ $(root_skew_advice "$have")"
   all the way up. Use its https:// URL, or clone it somewhere root-owned and list that."
         done < "$SYS_LIST"
     fi
+    if [[ -r $SYS_CATALOGS ]]; then
+        local scat
+        while read -r scat _; do
+            [[ -z ${scat:-} || $scat == \#* ]] && continue
+            valid_url "$scat" && ! root_usable "$scat" || continue
+            _bad "root ignores the catalog '$scat' in $SYS_CATALOGS: root does not own it all the way up."
+        done < "$SYS_CATALOGS"
+    fi
 
     info "clones"
     # Everything the user side knows about a system app is read out of
@@ -3781,6 +3804,8 @@ expected https://… or an absolute path to a local repo (http:// is refused: an
             as_root_kiwi catalog add "$url" --system
                 return
             fi
+            [[ $SIDE -ne 0 ]] || root_usable "$url" ||
+                die "root follows a local catalog only if root owns it and every folder above it, and nobody else can write there: $url"
             mkdir -p "$(dirname "$f")"; touch "$f"
             list_has "$f" "$url" && die "catalog already registered in $f"
             # Catalogs are cloned into a directory named after the repo, so two

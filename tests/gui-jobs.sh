@@ -187,6 +187,21 @@ check("root dialog: no target, or one that is no commit, is not passed on",
       main.root_plan("target_system=\ntarget_user=--all\n") == ([], {}))
 check("root dialog: the commits become --expect values",
       main.expect_args({"app": shown}) == ["app:system=" + B, "app:user=" + A])
+also, shown = main.root_plan("target_system=%s\ndepends_installs_system=dep\ndepends_target_system=dep=%s bad=x\n" % (A, B))
+check("root dialog: an app that comes along as root is bound to its commit too",
+      main.expect_args({**main.also_expected({"app": shown}), "app": shown}) == ["app:system=" + A, "dep:system=" + B])
+
+
+def markup_ok(t):
+    try:
+        main.Pango.parse_markup(main._md_inline(t), -1, "\0"); return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+check("README: markers that cross do not empty the paragraph",
+      all(markup_ok(t) for t in ("`**foo` bar**", "**a *b** c*", "*a `b* c`", "[x **y](z) w**", "a & b < c")))
+check("README: code stays code", main._md_inline("`**x**` **y**") == "<tt>**x**</tt> <b>y</b>")
 w = Fake()
 Win._register_then(w, ["https://a.test/x.git"], "install", ["app"], ["app:system=" + B])
 w.jobs[0]["after"](0)

@@ -28,6 +28,26 @@ history actually lives.
   instead of ending with success. `uninstall --purge` names the apps that stay
   installed without an updater, with their addresses.
 
+**Security: a second review of kiwi-updater** (four findings, all reproduced).
+
+- Root follows a local catalog only if root owns it and every folder above it,
+  as it already did for apps. `kiwi doctor` names one that is ignored.
+- Kiwi installed for root takes the place of root's lists from nobody's
+  environment. Under `sudo -E`, the caller's `XDG_CONFIG_HOME` pointed it at
+  lists the caller can write, and root ran the installers they name.
+- `--expect` is checked before anything of the new release is used. Its
+  dependencies and packages were installed first. The root dialog in Kiwi Apps
+  also binds the apps that come along as root to their commits
+  (`depends_target_system=` in `kiwi info --porcelain`).
+- `get-kiwi.sh` and the root setup check a release before they check it out,
+  and do not keep a clone they made for a refused one.
+- Smaller faults: one catalog listed in two spellings was synced twice; two
+  listings at once ran into each other's git lock; the passwordless rule went
+  to an empty `wheel` group on machines whose admins are in `sudo`; the
+  release tools accept `1.2`, `v1.2` and `1.2.0` as one version, once; in Kiwi
+  Apps, messages with an `&` were empty, some README paragraphs too, and a
+  double click asked for root twice.
+
 **Moving to another address.**
 
 - An app or a catalog can move, also to a repository with SHA-256 commits and

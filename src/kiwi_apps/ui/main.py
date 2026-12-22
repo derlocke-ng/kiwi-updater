@@ -236,12 +236,21 @@ _MD_IMG = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 def _md_inline(s):
     """Inline markdown to Pango markup. Escaped FIRST, so nothing in the
     document can inject markup — only then are the markers turned into tags."""
-    s = _MD_IMG.sub("", s)
-    s = esc(s)
-    s = _MD_CODE.sub(r"<tt>\1</tt>", s)
-    s = _MD_BOLD.sub(r"<b>\1</b>", s)
-    s = _MD_ITAL.sub(r"<i>\1</i>", s)
-    s = _MD_LINK.sub(r"<u>\1</u>", s)
+    plain = esc(_MD_IMG.sub("", s))
+    out = []
+    # code spans are what they are: a ** inside one is two stars
+    for i, part in enumerate(_MD_CODE.split(plain)):
+        if i % 2:
+            out.append("<tt>%s</tt>" % part)
+            continue
+        part = _MD_BOLD.sub(r"<b>\1</b>", part)
+        part = _MD_ITAL.sub(r"<i>\1</i>", part)
+        out.append(_MD_LINK.sub(r"<u>\1</u>", part))
+    s = "".join(out)
+    try:                        # markers that cross give tags that cross
+        Pango.parse_markup(s, -1, "\0")
+    except GLib.Error:
+        return plain
     return s
 
 
@@ -729,7 +738,7 @@ def update_label(shown, total):
 def root_plan(info_porcelain):
     """From `kiwi info --porcelain`: (apps that also install as root,
     {scope: (commit, release)} of what each part would be installed at)."""
-    also, target, ref = [], {}, {}
+    also, target, ref, come = [], {}, {}, {}
     for line in info_porcelain.splitlines():
         k, _, v = line.partition("=")
         if k == "depends_installs_system":
@@ -738,14 +747,24 @@ def root_plan(info_porcelain):
             target[k[7:]] = v
         elif k in ("target_ref_user", "target_ref_system"):
             ref[k[11:]] = v
-    return also, {sc: (sha, ref.get(sc, "")) for sc, sha in target.items()}
+        elif k == "depends_target_system":
+            come = dict(x.split("=", 1) for x in v.split() if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*=[0-9a-f]{40,64}", x))
+    plan = {sc: (sha, ref.get(sc, "")) for sc, sha in target.items()}
+    if come:
+        plan["also"] = come
+    return also, plan
+
+
+def also_expected(shown):
+    """The apps that come along as root, as entries of their own for --expect."""
+    return {n: {"system": (sha, "")} for plan in shown.values() for n, sha in plan.get("also", {}).items()}
 
 
 def expect_args(shown):
     """{app: {scope: (commit, release)}} -> the values of kiwi's --expect."""
     return ["%s:%s=%s" % (name, sc, rel[0])
             for name, scopes in sorted(shown.items()) for sc, rel in sorted(scopes.items())
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)]
+            if sc in ("user", "system") and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)]
 
 
 def hero_idle_text(unreachable, checking=False):
@@ -1790,6 +1809,7 @@ class Window(Adw.ApplicationWindow):
                 max_children_per_line=12, margin_start=12, margin_end=12,
                 margin_bottom=10)
         self.category = ""
+        self._asking = set()    # apps whose root dialog is being prepared
         self._chips = []
 
         # ---- hero ----
@@ -2405,8 +2425,9 @@ class Window(Adw.ApplicationWindow):
         # The same commits go to kiwi with --expect, and root refuses to run
         # anything else (scan finding 1): the question "install this with
         # root access?" is then about one release, not about a name.
+        self._asking -= set(names)
         shown = shown or {}
-        expect = expect_args(shown)
+        expect = expect_args({**also_expected(shown), **shown})
         parts, unknown = [], []
         for name, url, origin, known, reason in apps:
             t = "<b>%s</b>\n%s\n<small>from %s%s</small>" % (
@@ -2514,6 +2535,10 @@ class Window(Adw.ApplicationWindow):
             root_apps = [a for a in self._all()
                          if a["name"] in wanted and a.needs_root]
             if root_apps:
+                # its answer takes a moment: a second click must not ask twice
+                if set(names) & self._asking:
+                    return
+                self._asking |= set(names)
                 self._confirm_root(verb, names, root_apps)
                 return
         self._mark_queued(names)     # _next_job relabels them "Running…" if they start now
@@ -2712,7 +2737,8 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def toast(self, text):
-        self.toasts.add_toast(Adw.Toast.new(text))
+        # a toast's title is markup: a bare & in an error left it empty
+        self.toasts.add_toast(Adw.Toast(title=esc(text)))
 
 
 class Application(Adw.Application):

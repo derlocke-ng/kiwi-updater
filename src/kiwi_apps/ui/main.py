@@ -9,6 +9,7 @@ All data comes from the CLI (`kiwi list --porcelain`, `kiwi info --porcelain`),
 which stays the single source of truth. Images are read from the app's own
 cloned repo, so nothing here fetches from the network.
 """
+import json
 import os
 import re
 import shlex
@@ -187,15 +188,14 @@ CSS = b"""
 .kiwi-side list { background: none; }
 .kiwi-side row { border-radius: 9px; margin: 1px 0; padding: 7px 9px; }
 .kiwi-side row:selected { background: alpha(@sidebar_fg_color, .13); }
-.kiwi-side row .chevron { opacity: 0; font-size: 1.25em; }
-.kiwi-side row:selected .chevron { opacity: 1; }
 .kiwi-name { font-weight: 700; }
 .kiwi-sub { font-size: .9em; opacity: .72; }
 .kiwi-label { font-size: .86em; font-weight: 700; opacity: .72; margin: 14px 10px 5px 10px; }
+.kiwi-section { font-weight: 700; opacity: .72; margin: 10px 2px 2px 2px; }
 .kiwi-count { border-radius: 999px; padding: 0 8px; font-size: .82em; font-weight: 700;
               background: alpha(@accent_bg_color, .30); color: @accent_color; }
-button.pill-small { border-radius: 999px; padding: 2px 12px; min-height: 24px; }
-.kiwi-dot { border-radius: 999px; min-width: 8px; min-height: 8px; background: @accent_color; }
+.kiwi-new { color: @accent_color; opacity: 1; font-weight: 700; }
+.kiwi-arrow { min-width: 40px; min-height: 40px; }
 
 /* an app's page */
 .kiwi-title { font-size: 1.62em; font-weight: 800; }
@@ -758,6 +758,15 @@ def read_activity(path, limit=100):
     return out
 
 
+def last_change(app):
+    """When this app was last installed or updated: the time of the note kiwi
+    keeps in its clone. For what was done before kiwi wrote Activity (3.4.0)."""
+    try:
+        return os.stat(os.path.join(app["repo_dir"], ".kiwi-installed")).st_mtime if app["repo_dir"] else 0
+    except OSError:
+        return 0
+
+
 def activity_line(e, title):
     done, verb = VERBS[e["verb"]]
     if not e["ok"]:
@@ -774,7 +783,47 @@ def when_text(then, now=None):
         return "Today, " + clock
     if t[:3] == time.localtime(now - 86400)[:3]:
         return "Yesterday, " + clock
+    if t[:3] == time.localtime(now + 86400)[:3]:
+        return "Tomorrow, " + clock
     return time.strftime("%-d %b" if t.tm_year == n.tm_year else "%-d %b %Y", t) + ", " + clock
+
+
+TIMER = "kiwi-updater.timer"
+
+
+def read_timer(run=subprocess.run):
+    """The background updates of this account: (state, last run, next run,
+    did the last one work). state is "enabled", "disabled", or "" where there
+    is no such timer or systemd does not answer; times are 0 when unknown."""
+    def ask(*args):
+        try:
+            p = run(["systemctl", "--user", *args], capture_output=True, text=True,
+                    stdin=subprocess.DEVNULL, timeout=20)
+            return p.stdout if p.returncode == 0 else ""
+        except Exception:  # noqa: BLE001
+            return ""
+    state = ask("show", TIMER, "-p", "UnitFileState", "--value").strip()
+    if state not in ("enabled", "disabled"):
+        return "", 0, 0, True
+    try:
+        t = json.loads(ask("list-timers", "--all", "--output=json", TIMER))[0]
+        last, nxt = (int(t.get(k) or 0) / 1000000 for k in ("last", "next"))
+    except (ValueError, LookupError, TypeError, AttributeError):    # systemd before 249 has no JSON here
+        last, nxt = 0, 0
+    result = ask("show", "kiwi-updater.service", "-p", "Result", "--value").strip()
+    return state, last, nxt if state == "enabled" else 0, result in ("", "success")
+
+
+def timer_text(state, last, nxt, worked):
+    if not state:
+        return "Not available: kiwi's timer is not installed for this account, or systemd did not answer"
+    said = []
+    if last:
+        said.append("last run: %s%s" % (when_text(last), "" if worked else ", failed (see Activity)"))
+    if state == "enabled" and nxt:
+        said.append("next: about %s" % when_text(nxt))
+    text = " · ".join(said)
+    return text[:1].upper() + text[1:] or ("Every 6 hours" if state == "enabled" else "Off")
 
 
 def category_label(raw):
@@ -835,7 +884,7 @@ def action_label(status, installed):
     if status == "update-available":
         return "Update"
     if status == "partial":
-        return "Complete install"
+        return "Finish Install"
     if status == "unreachable" and installed:
         return "Check Again"
     return "Reinstall" if status == "installed" else "Install"
@@ -855,7 +904,7 @@ def parse_porcelain(text):
             url=p[5], desc=p[6], tref=f(7), category=f(8), tags=f(9),
             repo_dir=f(10), root_reason=f(11), installed_scopes=f(12),
             pinned=f(13), icon=f(14), origin=f(15), root_known=f(16),
-            title=f(17), host=f(18))))
+            title=f(17), host=f(18), desktop_id=f(19))))
     return rows
 
 
@@ -867,7 +916,7 @@ LAUNCHER_DIRS = (os.path.join(GLib.get_user_data_dir(), "applications"),
 DESKTOP_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$")
 
 
-def app_launcher(app, desktop_id=""):
+def app_launcher(app, desktop_id="", entries=None):
     """The desktop entry that opens an installed app, or None.
 
     Only apps whose manifest lists the `gui` component have one: a command,
@@ -883,7 +932,7 @@ def app_launcher(app, desktop_id=""):
         cands = [Gio.DesktopAppInfo.new(desktop_id + ".desktop")]
     else:
         want = app["name"].replace("-", "").lower()
-        cands = [i for i in Gio.AppInfo.get_all()
+        cands = [i for i in (Gio.AppInfo.get_all() if entries is None else entries)
                  if isinstance(i, Gio.DesktopAppInfo)
                  and (i.get_id() or "").startswith("eu.kiwinetwork.")
                  and (i.get_id() or "")[len("eu.kiwinetwork."):].lower()
@@ -1020,7 +1069,7 @@ class ShotDialog(Adw.Dialog):
             header.pack_start(nav)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        body.append(self.car)
+        body.append(with_arrows(self.car, len(paths)))
         if len(paths) > 1:
             body.append(Adw.CarouselIndicatorDots(carousel=self.car))
             body.append(self._strip())
@@ -1098,6 +1147,41 @@ class ShotDialog(Adw.Dialog):
         return False
 
 
+def with_arrows(car, count):
+    """A carousel with a button for the previous and the next picture on it."""
+    over = Gtk.Overlay(child=car)
+    if count < 2:
+        return over
+    at = [0]
+
+    def show():
+        prev.set_visible(at[0] > 0)
+        nxt.set_visible(at[0] < count - 1)
+
+    def go(by):
+        at[0] = max(0, min(count - 1, at[0] + by))
+        car.scroll_to(car.get_nth_page(at[0]), True)
+        show()
+
+    def arrow(icons, tip, side, by):
+        b = Gtk.Button(icon_name=ui_icon(*icons), tooltip_text=tip, halign=side, valign=Gtk.Align.CENTER,
+                       margin_start=10, margin_end=10)
+        for c in ("osd", "circular", "kiwi-arrow"):
+            b.add_css_class(c)
+        b.connect("clicked", lambda *_: go(by))
+        over.add_overlay(b)
+        return b
+    prev = arrow(("go-previous-symbolic", "go-previous"), "Previous Picture", Gtk.Align.START, -1)
+    nxt = arrow(("go-next-symbolic", "go-next"), "Next Picture", Gtk.Align.END, 1)
+
+    def paged(_car, index):
+        at[0] = int(index)
+        show()
+    car.connect("page-changed", paged)
+    show()
+    return over
+
+
 def label(text, *css, wrap=False, markup=False, **kw):
     lbl = Gtk.Label(xalign=0, wrap=wrap, **kw)
     (lbl.set_markup if markup else lbl.set_label)(text or "")
@@ -1133,8 +1217,8 @@ def review_box(question, facts, note, buttons, top=False):
 
 
 class AppPage(Gtk.Box):
-    """Everything about one app: what it is, its state, its add-ons; and, folded
-    under App details, the parts that should make you think twice: what it
+    """Everything about one app: what it is, its state, its add-ons and
+    pictures; then the parts that should make you think twice: what it
     installs, what it needs, its installer, and why it wants root."""
 
     def __init__(self, win, app, hit=""):
@@ -1143,28 +1227,16 @@ class AppPage(Gtk.Box):
         self.app = app
         self.hit = hit              # the add-on a search led to
         self.asking = ""            # the app whose question is open: this one, or an add-on
-        self._launcher = None
         self._shown = None
-
-        group = Gio.SimpleActionGroup()
-        for name, call in (("uninstall", lambda: win.run_action("uninstall", [app["name"]])),
-                           ("reinstall", lambda: win.run_action("install", [app["name"]]))):
-            act = Gio.SimpleAction.new(name, None)
-            act.connect("activate", lambda _a, _p, c=call: c())
-            group.add_action(act)
-        self.insert_action_group("page", group)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, valign=Gtk.Align.START,
                       margin_top=24, margin_bottom=28, margin_start=20, margin_end=20)
         self.top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=17)
         self.shots = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, visible=False)
-        self.more = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, margin_top=14)
-        self.details = Gtk.Expander(child=self.more)
-        self.details.set_label_widget(label("App details", "kiwi-name"))
+        self.more = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
         box.append(self.top)
         box.append(self.shots)
-        box.append(Gtk.Separator())
-        box.append(self.details)
+        box.append(self.more)
         self.append(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
                                        child=Adw.Clamp(child=box, maximum_size=800, tightening_threshold=700)))
         self._build_top()
@@ -1206,45 +1278,31 @@ class AppPage(Gtk.Box):
             chip = Gtk.Label(label="✓ Installed", valign=Gtk.Align.CENTER)
             chip.add_css_class("kiwi-installed")
             buttons.append(chip)
-        self.open_btn = Gtk.Button(label="Open", visible=False)
-        self.open_btn.connect("clicked", lambda *_: self.win.launch(self._launcher))
-        buttons.append(self.open_btn)
-        self.action_btn = self._button(a, "suggested-action")
-        if self.action_btn is not None:
-            buttons.append(self.action_btn)
-        if a.is_installed:
-            menu = Gio.Menu()
-            if a["status"] in ("installed", "update-available"):
-                menu.append("Reinstall", "page.reinstall")
-            menu.append("Uninstall…", "page.uninstall")
-            more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="More",
-                                  valign=Gtk.Align.CENTER)
-            more.add_css_class("flat")
-            buttons.append(more)
+        for b in (self.win.open_button(a), self._button(a, "suggested-action"), self.win.more_button(a)):
+            if b is not None:
+                buttons.append(b)
         self.top.append(row)
         if self.win.narrow:
             self.top.append(buttons)
         else:
             row.append(buttons)
-        self._show_open()
 
         self.top.append(label(a["desc"], wrap=True))
-        note = {"partial": "Not completely installed. Complete installs what is missing.",
+        note = {"partial": "Not completely installed. Finish Install adds what is missing.",
                 "unreachable": "Its source did not answer, so it is not known whether there is an update."
                 }.get(a["status"])
         if a["pinned"]:
-            note = "Stays at %s until you unpin it (App details)." % a["pinned"]
+            note = "Stays at %s until you unpin it (Updates, below)." % a["pinned"]
         if note:
             self.top.append(label(note, "warning" if a["status"] == "partial" else "dim-label", wrap=True))
         if self.asking == a["name"]:
             self.top.append(self._question(a, top=True))
 
         host = self.win.host_of(a)
-        if host is not None:
-            back = Gtk.Button(label="‹ %s" % host.title, halign=Gtk.Align.START)
-            back.add_css_class("flat")
-            back.connect("clicked", lambda *_: self.win.open_app(host["name"], hit=a["name"]))
-            self.top.prepend(back)
+        if host is not None and not self.win.came_from(host["name"]):
+            link = Gtk.Button(label="Add-on of %s" % host.title, halign=Gtk.Align.START)
+            link.connect("clicked", lambda *_: self.win.open_app(host["name"], hit=a["name"]))
+            self.top.append(link)
         self._build_addons()
 
     def _build_addons(self):
@@ -1295,26 +1353,7 @@ class AppPage(Gtk.Box):
         self._build_top()
 
     def _question(self, a, top=False):
-        """Install or remove, asked where the button was. What installs as root
-        is asked by the window's root dialog, once, so not here as well."""
-        host = self.win.host_of(a)
-        removing = a["status"] in ("installed", "unreachable", "update-available")
-        verb = "Remove" if removing else "Install"
-        q = "%s %s%s?" % (verb, a.title, "" if host is None else " %s %s" % ("from" if removing else "for", host.title))
-        facts = " · ".join(x for x in (publisher(a["url"]), a["ver"] if a["ver"] != "-" else "",
-                                       scope_text(a.scope_list)) if x)
-        note = ("Its own settings stay." if removing else
-                "Installs %s first." % host.title if host is not None and not host.is_installed else a["desc"] if not top else "")
-
-        def go():
-            self.asking = ""
-            self.win.run_action("uninstall" if removing else "install", [a["name"]], confirmed=True)
-            self._build_top()
-        buttons = [("Cancel", None, lambda: self._ask(a["name"]))]
-        if not top:
-            buttons.append(("Details", None, lambda: self.win.open_app(a["name"])))
-        buttons.append((verb, "destructive-action" if removing else "suggested-action", go))
-        return review_box(q, facts, note, buttons, top)
+        return self.win.question(a, lambda: self._ask(self.asking), top)
 
     def _show_shots(self, paths):
         """The app's own pictures, below its add-ons; each opens full size."""
@@ -1335,15 +1374,9 @@ class AppPage(Gtk.Box):
             btn.add_css_class("kiwi-shot-btn")
             btn.connect("clicked", lambda _b, idx=i: ShotDialog(paths, idx).present(self.win))
             car.append(btn)
-        self.shots.append(car)
+        self.shots.append(with_arrows(car, len(paths)))
         if len(paths) > 1:
             self.shots.append(Adw.CarouselIndicatorDots(carousel=car))
-
-    def _show_open(self):
-        there = self._launcher is not None and self.app.is_installed
-        self.open_btn.set_visible(there)
-        if there:
-            self.open_btn.set_tooltip_text("Open %s" % self._launcher.get_name())
 
     # ---- how this app tracks versions ------------------------------------
     def _version_group(self, info):
@@ -1450,8 +1483,6 @@ class AppPage(Gtk.Box):
     def _populate(self, info):
         while (c := self.more.get_first_child()) is not None:
             self.more.remove(c)
-        self._launcher = app_launcher(self.app, info.get("desktop_id", ""))
-        self._show_open()
         rd = info.get("repo_dir", "")
 
         shots = [shot_file(rd, p) for p in info.get("screenshots", "").split()]
@@ -1784,8 +1815,7 @@ class PreferencesDialog(Preferences):
 
     def __init__(self, win):
         updates = Adw.PreferencesGroup(
-            title="Updates",
-            description="The background timer checks every 6 hours either way")
+            title="Updates")
         packages = Adw.PreferencesGroup(
             title="Packages",
             description="When an app needs a package this system does not have")
@@ -1799,6 +1829,11 @@ class PreferencesDialog(Preferences):
 
     # ── updates ───────────────────────────────────────────────────────────
     def _build_updates(self, grp):
+        self.timer_row = Adw.SwitchRow(title="Update in the background", subtitle="…", sensitive=False)
+        self._timer_setting = False                 # the switch is moved by us
+        self.timer_row.connect("notify::active", self._timer_changed)
+        grp.add(self.timer_row)
+        self._timer_ask()
         row = Adw.ComboRow(
             title="Check while open",
             subtitle="new releases and catalog changes; you choose when to update",
@@ -1808,6 +1843,35 @@ class PreferencesDialog(Preferences):
         row.connect("notify::selected",
                     lambda r, _p: self._refresh_changed(mins[r.get_selected()]))
         grp.add(row)
+
+    def _timer_ask(self, first=None):
+        """Read the timer off the main thread, after running `first`."""
+        self.timer_row.set_sensitive(False)
+
+        def work():
+            err = ""
+            if first:
+                try:
+                    p = subprocess.run(first, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+                    err = "" if p.returncode == 0 else (p.stderr.strip().splitlines() or ["systemctl failed"])[-1]
+                except Exception as e:  # noqa: BLE001
+                    err = str(e)
+            GLib.idle_add(self._timer_answer, read_timer(), err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _timer_answer(self, timer, err):
+        self._timer_setting = True
+        self.timer_row.set_active(timer[0] == "enabled")
+        self._timer_setting = False
+        self.timer_row.set_subtitle(esc(timer_text(*timer)))
+        self.timer_row.set_sensitive(bool(timer[0]))
+        if err:
+            self._toast("Not changed: %s" % err)
+        return False
+
+    def _timer_changed(self, row, _p):
+        if not self._timer_setting:
+            self._timer_ask(["systemctl", "--user", "enable" if row.get_active() else "disable", "--now", TIMER])
 
     def _refresh_changed(self, minutes):
         self.win.settings.set("refresh_minutes", minutes)
@@ -1921,18 +1985,21 @@ class Window(Adw.ApplicationWindow):
         self._names = {}         # app name -> App, of the last listing
         self._asking = set()     # apps whose root dialog is being prepared
         self._skipped = set()    # updates the user unticked
-        self.category = ""       # show only this one ("": all)
+        self.view = "all:"       # what is chosen on the left: all:, installed:, updates:, activity: or cat:<name>
+        self.asking = ""         # the app in the list whose question is open
+        self._launchers = {}     # app name -> the desktop entry that opens it
         self._last_check = 0     # when every source was last asked
-        self.shown = None        # what is on the right: an app's name, "updates:" or "activity:"
-        self.page = None         # its widget, for an app
+        self.page = None         # the app's page that is open over the list
+        self._before = []        # the pages it was reached through, for Back
         self._job_steps = {}     # app name -> [steps done, steps in all]
 
         for name, call in (("doctor", self._open_doctor), ("sources", self.open_sources),
-                           ("search", self._focus_search)):
+                           ("search", self._focus_search), ("back", self.back)):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, c=call: c())
             self.add_action(action)
         app.set_accels_for_action("win.search", ["<Control>f"])
+        app.set_accels_for_action("win.back", ["<Alt>Left"])
 
         # One header bar over both sides, the kit's (ui-rules 2 and 3), with
         # the app's icon and name at the start.
@@ -1949,8 +2016,8 @@ class Window(Adw.ApplicationWindow):
         self.btn_refresh.set_tooltip_text("Refresh and check for updates")
         self._spare = [self.jobs.output_button, *_buttons_with(header, "Preferences")]
         self.btn_back = Gtk.Button(icon_name=ui_icon("go-previous-symbolic", "go-previous"),
-                                   tooltip_text="Back to the List", visible=False)
-        self.btn_back.connect("clicked", lambda *_: self.split.set_show_content(False))
+                                   tooltip_text="Back  (Alt+←)", visible=False)
+        self.btn_back.connect("clicked", lambda *_: self.back())
         header.pack_start(self.btn_back)
         self.brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.brand.append(Gtk.Image(icon_name=APP_ID, pixel_size=28))
@@ -1958,12 +2025,17 @@ class Window(Adw.ApplicationWindow):
         header.pack_start(self.brand)
 
         self.content = Adw.Bin(hexpand=True, vexpand=True)
+        self._build_apps()
         self._build_updates()
         self._build_activity()
+        self.content.set_child(self.apps_view)
+        mouse = Gtk.GestureClick(button=8)          # the back button many mice have
+        mouse.connect("pressed", lambda *_: self.back())
+        self.content.add_controller(mouse)
         self.split = Adw.NavigationSplitView(
             sidebar=Adw.NavigationPage(child=self._build_side(), title="Apps", tag="list"),
             content=Adw.NavigationPage(child=self.content, title="App", tag="page"),
-            min_sidebar_width=230, max_sidebar_width=270, sidebar_width_fraction=0.24, vexpand=True)
+            min_sidebar_width=190, max_sidebar_width=220, sidebar_width_fraction=0.2, vexpand=True)
         self.split.connect("notify::show-content", lambda *_: self._show_back())
         self.split.connect("notify::collapsed", lambda *_: self._show_back())
 
@@ -1992,102 +2064,23 @@ class Window(Adw.ApplicationWindow):
         self.refresh()
         self.set_auto_refresh(refresh_minutes(self.settings))
 
-    # ── left: search and the list ────────────────────────────────────────
+    # ── left: what to look at ────────────────────────────────────────────
+    NAV_ICONS = {"all:": ("view-app-grid-symbolic", "view-app-grid"),
+                 "installed:": ("object-select-symbolic", "object-select", "emblem-ok"),
+                 "updates:": ("software-update-available-symbolic", "software-update-available",
+                              "system-software-update"),
+                 "activity:": ("document-open-recent-symbolic", "document-open-recent")}
+
     def _build_side(self):
-        self.search = Gtk.SearchEntry(placeholder_text="Find apps or add-ons", hexpand=True,
-                                      margin_top=14, margin_bottom=4, margin_start=10, margin_end=10)
-        self.search.connect("search-changed", lambda *_: self._fill_side())
-        self.search.connect("activate", lambda *_: self._open_first())
-        # which category, and in which order: a menu beside the search
-        sort = self.settings["sort"] if self.settings["sort"] in dict(self.SORTS) else "state"
-        for name, value, changed in (("category", "", self._on_category), ("sort", sort, self._on_sort)):
-            act = Gio.SimpleAction.new_stateful(name, GLib.VariantType.new("s"), GLib.Variant("s", value))
-            act.connect("activate", lambda a, v, c=changed: (a.set_state(v), c(v.get_string())))
-            self.add_action(act)
-        self.sort = sort
-        self.search.set_margin_end(0)
-        self.filter_btn = Gtk.MenuButton(icon_name=ui_icon("view-sort-descending-symbolic", "view-sort-descending",
-                                                           "view-more-symbolic"),
-                                         tooltip_text="Category and Order", valign=Gtk.Align.END, margin_end=10,
-                                         margin_bottom=4)
-        self.filter_btn.add_css_class("flat")
-        self._cats = None
-        # the chosen category stays in sight, and one click takes it off
-        self.cat_btn = Gtk.Button(visible=False, halign=Gtk.Align.START, margin_start=10, margin_top=6,
-                                  tooltip_text="Show All Categories")
-        self.cat_btn.add_css_class("kiwi-tint")
-        self.cat_btn.add_css_class("pill-small")
-        self.cat_btn.connect("clicked", lambda *_: self.set_category(""))
         self.side = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_start=10, margin_end=10,
-                                margin_bottom=12)
-        self.side.connect("row-activated", lambda _l, r: self._open_row(r))
+                                margin_top=12, margin_bottom=12)
+        self.side.connect("row-activated", lambda _l, r: self.show_view(r.key))
         self.side.set_header_func(self._side_header)
         self._side_key = None
-        self.none = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, visible=False,
-                            margin_top=18, margin_start=18, margin_end=18)
-        self.none_text = label("", "kiwi-sub", wrap=True)
-        self.none.append(self.none_text)
-        self.none_btn = Gtk.Button(halign=Gtk.Align.START)
-        self.none_btn.connect("clicked", lambda *_: self._clear() if self.search.get_text() or self.category
-                              else self.open_sources())
-        self.none.append(self.none_btn)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        inner.append(self.side)
-        inner.append(self.none)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.add_css_class("kiwi-side")
-        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        line.append(self.search)
-        line.append(self.filter_btn)
-        box.append(line)
-        box.append(self.cat_btn)
-        box.append(Gtk.ScrolledWindow(child=inner, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True))
+        box.append(Gtk.ScrolledWindow(child=self.side, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True))
         return box
-
-    SORTS = (("state", "Installed First"), ("name", "By Name"), ("category", "By Category"))
-
-    def set_category(self, value):
-        self.lookup_action("category").activate(GLib.Variant("s", value))
-
-    def _on_category(self, value):
-        self.category = value
-        self._fill_side()
-
-    def _on_sort(self, value):
-        self.sort = value
-        self.settings.set("sort", value)
-        self._fill_side()
-
-    def _fill_filter(self):
-        """The menu's categories: those of the apps there are, with their number."""
-        count, name = {}, {}
-        for a in self._all():
-            if self.host_of(a) is None:
-                count[a.category] = count.get(a.category, 0) + 1
-                name.setdefault(a.category, category_label(a["category"]))
-        if self.category and self.category not in count and self._last_check:
-            self.lookup_action("category").set_state(GLib.Variant("s", ""))
-            self.category = ""          # its last app is gone: nobody could see why the list is empty
-        self.cat_btn.set_label("%s  ✕" % name.get(self.category, ""))
-        self.cat_btn.set_visible(bool(self.category))
-        cats = sorted(((name[c], c, n) for c, n in count.items() if c), key=lambda x: x[0].casefold())
-        if cats == self._cats:
-            return
-        self._cats = cats
-        menu, first, order = Gio.Menu(), Gio.Menu(), Gio.Menu()
-
-        def add(to, text, action, value):
-            item = Gio.MenuItem.new(text, None)
-            item.set_action_and_target_value("win." + action, GLib.Variant("s", value))
-            to.append_item(item)
-        add(first, "All  (%d)" % sum(count.values()), "category", "")
-        for text, c, n in cats:
-            add(first, "%s  (%d)" % (text, n), "category", c)
-        for value, text in self.SORTS:
-            add(order, text, "sort", value)
-        menu.append_section("Category", first)
-        menu.append_section("Order", order)
-        self.filter_btn.set_menu_model(menu)
 
     @staticmethod
     def _side_header(row, before):
@@ -2096,150 +2089,389 @@ class Window(Adw.ApplicationWindow):
         if (have.get_label() if have is not None else "") != want:
             row.set_header(label(want, "kiwi-label") if want else None)
 
-    def _side_items(self):
-        """What the list shows: [(section, key, app, add-on's host)]."""
+    def _views(self):
+        """The left side: [(section, key, title, number)]. An add-on counts
+        with the app it belongs to, not by itself."""
+        apps = [a for a in self._all() if self.host_of(a) is None]
+        count, name = {}, {}
+        for a in apps:
+            count[a.category] = count.get(a.category, 0) + 1
+            name.setdefault(a.category, category_label(a["category"]))
+        return [("", "all:", "All Apps", len(apps)),
+                ("", "installed:", "Installed", sum(a.is_installed for a in apps)),
+                ("", "updates:", "Updates", len(self._updates())),
+                ("", "activity:", "Activity", 0)] + sorted(
+            (("Categories", "cat:" + c, name[c], n) for c, n in count.items()), key=lambda v: v[2].casefold())
+
+    def _fill_side(self):
+        views = self._views()
+        if views != self._side_key:
+            self._side_key = views
+            self.side.remove_all()
+            for section, key, title, n in views:
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+                icons = self.NAV_ICONS.get(key) or CATEGORY_ICON.get(key[4:], FALLBACK_ICON)
+                box.append(Gtk.Image(icon_name=ui_icon(*icons), pixel_size=18))
+                t = label(title, "kiwi-name", ellipsize=Pango.EllipsizeMode.END)
+                t.set_hexpand(True)
+                box.append(t)
+                if n:
+                    box.append(label(str(n), "kiwi-count" if key == "updates:" else "kiwi-sub",
+                                     valign=Gtk.Align.CENTER))
+                row = Gtk.ListBoxRow(child=box)
+                row.key, row.section = key, section
+                self.side.append(row)
+        if self.view not in [v[1] for v in views]:      # the last app of a category is gone
+            self.view = "all:"
+        self._select()
+
+    def _select(self):
+        i = 0
+        while (r := self.side.get_row_at_index(i)) is not None:
+            if r.key == self.view:
+                self.side.select_row(r)
+                return
+            i += 1
+
+    # ── right: the apps ──────────────────────────────────────────────────
+    SORTS = (("state", "Updates First"), ("name", "By Name"), ("category", "By Category"))
+
+    def _build_apps(self):
+        self.search = Gtk.SearchEntry(placeholder_text="Find apps or add-ons", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self._on_search())
+        self.search.connect("activate", lambda *_: self._open_first())
+        self.sort = self.settings["sort"] if self.settings["sort"] in dict(self.SORTS) else "state"
+        self.sort_drop = Gtk.DropDown.new_from_strings([t for _v, t in self.SORTS])
+        self.sort_drop.set_tooltip_text("Order")
+        self.sort_drop.set_selected([v for v, _t in self.SORTS].index(self.sort))
+        self.sort_drop.connect("notify::selected", self._on_sort)
+        tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tools.append(self.search)
+        tools.append(self.sort_drop)
+
+        self.apps_title = label("All Apps", "kiwi-title", ellipsize=Pango.EllipsizeMode.END)
+        self.apps_title.set_hexpand(True)
+        self.btn_update_here = Gtk.Button(valign=Gtk.Align.CENTER, visible=False)
+        self.btn_update_here.add_css_class("suggested-action")
+        self.btn_update_here.connect("clicked", self._on_update_all)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        head.append(self.apps_title)
+        head.append(self.btn_update_here)
+
+        self.none = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, visible=False, margin_top=12)
+        self.none_text = label("", "kiwi-sub", wrap=True)
+        self.none.append(self.none_text)
+        self.none_btn = Gtk.Button(halign=Gtk.Align.START)
+        self.none_btn.connect("clicked", lambda *_: self.search.set_text("") if self.search.get_text()
+                              else self.open_sources())
+        self.none.append(self.none_btn)
+        self.groups = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._apps_key = None
+        self.app_rows = {}          # what the list shows: name -> its row
+
+        fixed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                        margin_top=18, margin_bottom=10, margin_start=20, margin_end=20)
+        fixed.append(tools)
+        fixed.append(head)
+        scrolled = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_bottom=28, margin_start=20, margin_end=20)
+        scrolled.append(self.groups)
+        scrolled.append(self.none)
+        self.apps_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.apps_view.append(Adw.Clamp(child=fixed, maximum_size=960, tightening_threshold=800))
+        self.apps_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
+            child=Adw.Clamp(child=scrolled, maximum_size=960, tightening_threshold=800))
+        self.apps_view.append(self.apps_scroll)
+
+    def _on_sort(self, *_):
+        self.sort = self.SORTS[self.sort_drop.get_selected()][0]
+        self.settings.set("sort", self.sort)
+        self._to_top()
+        self._fill_apps()
+
+    def _on_search(self):
+        """A search looks through all apps, whatever was chosen on the left."""
+        if words(self.search.get_text()):
+            self.view = "all:"
+            self._select()
+        self._to_top()
+        self._fill_apps()
+
+    def _to_top(self):
+        """Another list than before: from its start, with no question open."""
+        if self.asking:
+            self._ask(self.asking)
+        self.apps_scroll.get_vadjustment().set_value(0)
+
+    def _listing(self):
+        """What the list shows: [(section, app, the app an add-on is for)]."""
         term = self.search.get_text()
-        def wanted(a):
-            return not self.category or a.category == self.category
-        apps = [a for a in self._all() if self.host_of(a) is None and a.matches(term) and wanted(a)]
+        cat = self.view[4:] if self.view.startswith("cat:") else None
+        apps = [a for a in self._all() if self.host_of(a) is None and a.matches(term)
+                and (cat is None or a.category == cat) and (self.view != "installed:" or a.is_installed)]
+        host = {}
+        if not words(term) and cat is None:     # an add-on is on its app's page, but its update is news here
+            host = {a["name"]: self.host_of(a) for a in self._updates() if self.host_of(a) is not None}
+            apps = sorted(apps + [self._names[n] for n in host], key=self._order)
         if self.sort == "category":
             apps.sort(key=lambda a: category_label(a["category"]).casefold())
         elif self.sort == "state":
-            apps.sort(key=lambda a: not a.is_installed)
+            apps.sort(key=lambda a: (a["status"] != "update-available", not a.is_installed))
 
         def section(a):
-            return {"category": category_label(a["category"]), "name": "Apps"}.get(
-                self.sort, "Installed" if a.is_installed else "Available")
-        found = [(section(a), a["name"], a, None) for a in apps]
+            if self.sort == "category":
+                return category_label(a["category"])
+            if self.sort == "name":
+                return ""
+            return "Update Available" if a["status"] == "update-available" else \
+                "Installed" if a.is_installed else "Not Installed"
+        found = [(section(a), a, host.get(a["name"])) for a in apps]
         if not words(term):
-            return ([] if self.category else [("", "updates:", None, None), ("", "activity:", None, None)]) + found
-        adds = [("Add-ons", a["name"], a, self.host_of(a)) for a in self._all()
-                if self.host_of(a) is not None and a.matches(term) and wanted(self.host_of(a))]
+            return found
+        adds = [("Add-ons", a, self.host_of(a)) for a in self._all() if self.host_of(a) is not None and a.matches(term)]
         # the add-on somebody typed the name of comes first
-        exact = any(words(a.title) == words(term) for _s, _k, a, _h in adds)
+        exact = any(words(a.title) == words(term) for _s, a, _h in adds)
         return adds + found if exact else found + adds
 
-    def _fill_side(self):
-        self._fill_filter()
-        items = self._side_items()
-        ups = len(self._updates())
+    def _fill_apps(self):
+        items = self._listing()
         # built again only when it would look different
-        key = (ups, [(s, k, a.line if a else "") for s, k, a, _h in items])
-        if key != self._side_key:
-            self._side_key = key
-            self.side.remove_all()
-            for sec, k, a, host in items:
-                row = self._side_row(k, a, host, ups)
-                row.section = sec
-                self.side.append(row)
+        key = (self.narrow, self.sort,
+               [(s, a.line, len(self.addons_of(a)), a["name"] in self._launchers) for s, a, _h in items])
+        if key != self._apps_key:
+            self._apps_key = key
+            while (c := self.groups.get_first_child()) is not None:
+                self.groups.remove(c)
+            self.app_rows, rows, last = {}, None, None
+            for section, a, host in items:
+                if section != last:
+                    last = section
+                    if section:
+                        self.groups.append(label(section, "kiwi-section"))
+                    rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+                    rows.add_css_class("boxed-list")
+                    rows.connect("row-activated", lambda _l, r: self._open_row(r))
+                    self.groups.append(rows)
+                row = self.app_rows[a["name"]] = self._list_row(a, host)
+                rows.append(row)
         term = words(self.search.get_text())
-        self.none.set_visible(not any(a for _s, _k, a, _h in items))
-        self.none_text.set_label("No results" if term else "Reading the list…" if self.refreshing and not self._last_check else
+        self.apps_title.set_label("Results" if term else
+                                  next((t for _s, k, t, _n in self._side_key or () if k == self.view), "All Apps"))
+        self._update_buttons()
+        self.none.set_visible(not items)
+        self.none_text.set_label("No results" if term else
+                                 "Reading the list…" if self.refreshing and not self._last_check else
+                                 "Nothing is installed yet." if self.view == "installed:" and self._names else
                                  "No apps yet. Apps come from catalogs, and nothing shows up until you add one.")
-        self.none_btn.set_label("Show All" if term or self.category else "Add a Source")
-        self.none_btn.set_visible(bool(term) or bool(self._last_check))
-        self._select()
+        self.none_btn.set_label("Clear Search" if term else "Add a Source")
+        self.none_btn.set_visible(bool(term) or bool(self._last_check and not self._names))
 
-    def _side_row(self, key, app, host, ups):
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
-        if app is None:
-            icons, name = {"updates:": (("software-update-available-symbolic", "software-update-available",
-                                         "system-software-update"), "Updates"),
-                           "activity:": (("document-open-recent-symbolic", "document-open-recent"), "Activity")}[key]
-            img = Gtk.Image(icon_name=ui_icon(*icons), pixel_size=18, width_request=34)
-            box.append(img)
-            t = label(name, "kiwi-name")
-            t.set_hexpand(True)
-            box.append(t)
-            if key == "updates:" and ups:
-                box.append(label(str(ups), "kiwi-count", valign=Gtk.Align.CENTER))
-        else:
-            box.append(tile(app, small=True, scale=self.get_scale_factor()))
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
-            col.append(label(app.title, "kiwi-name", ellipsize=Pango.EllipsizeMode.END))
-            col.append(label("For %s" % host.title if host is not None else app["desc"], "kiwi-sub",
-                             ellipsize=Pango.EllipsizeMode.END))
-            box.append(col)
-            if app["status"] == "update-available":
-                dot = Gtk.Box(valign=Gtk.Align.CENTER, tooltip_text="Update available")
-                dot.add_css_class("kiwi-dot")
-                box.append(dot)
-        box.append(label("›", "chevron", valign=Gtk.Align.CENTER))
-        row = Gtk.ListBoxRow(child=box)
-        row.key, row.host = key, host
+    def _list_row(self, a, host):
+        """One app: what it is, its version, and everything to do with it."""
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        line.add_css_class("kiwi-line")
+        line.append(tile(a, small=True, scale=self.get_scale_factor()))
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
+        text.append(label(a.title, "kiwi-name", ellipsize=Pango.EllipsizeMode.END))
+        more = len(self.addons_of(a))
+        text.append(label("For %s" % host.title if host is not None else
+                          ("%d add-on%s · " % (more, "" if more == 1 else "s") if more else "") + a["desc"],
+                          "kiwi-sub", ellipsize=Pango.EllipsizeMode.END))
+        line.append(text)
+        new = a["status"] == "update-available" and a["tref"].removeprefix("v")
+        if not self.narrow:
+            if a["pinned"]:
+                line.append(pill("PINNED", "warn", "Stays at %s" % a["pinned"]))
+            ver = a["ver"] if a["ver"] != "-" else ""
+            line.append(label("%s → %s" % (ver, new) if new else ver, "kiwi-new" if new else "kiwi-sub",
+                              valign=Gtk.Align.CENTER))
+        act = self.action_button(a, "suggested-action" if new else "kiwi-tint", on_install=lambda: self._ask(a["name"]))
+        # a narrow window has room for one button; Open is in the menu too
+        for b in (None if self.narrow and act is not None else self.open_button(a), act, self.more_button(a, True)):
+            if b is not None:
+                line.append(b)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        col.append(line)
+        row = Gtk.ListBoxRow(child=col, activatable=True)
+        row.key, row.app, row.host, row.question = a["name"], a, host, None
+        self._row_question(row)
         return row
 
-    def _rows(self):
-        i, out = 0, []
-        while (r := self.side.get_row_at_index(i)) is not None:
-            out.append(r)
-            i += 1
-        return out
+    def _ask(self, name):
+        """Open or close the question in an app's row; one at a time."""
+        before, self.asking = self.asking, "" if self.asking == name else name
+        for n in {before, self.asking} - {""}:
+            if n in self.app_rows:
+                self._row_question(self.app_rows[n])
 
-    def _select(self):
-        """Mark what is open: the app, or in a search the add-on it led to."""
-        hit = self.page.hit if self.page is not None else ""
-        rows = self._rows()
-        mine = next((r for r in rows if hit and r.key == hit), None) or \
-            next((r for r in rows if r.key == self.shown), None)
-        self.side.select_row(mine)
+    def _row_question(self, row):
+        if row.question is not None:
+            row.get_child().remove(row.question)
+            row.question = None
+        if self.asking == row.key:
+            row.question = self.question(row.app, lambda: self._ask(row.key))
+            row.get_child().append(row.question)
+            # once it has its place
+            GLib.idle_add(self._scroll_to, row.question, priority=GLib.PRIORITY_LOW)
+
+    def _scroll_to(self, box):
+        """The last app in sight was asked about, and the question opened
+        below the edge of the window."""
+        ok, at = box.compute_bounds(self.apps_scroll) if box.get_mapped() else (False, None)
+        below = at.get_y() + at.get_height() + 14 - self.apps_scroll.get_height() if ok else 0
+        if below > 0:
+            adj = self.apps_scroll.get_vadjustment()
+            adj.set_value(adj.get_value() + below)
+        return False
+
+    def question(self, a, close, top=False):
+        """Install or remove, asked where the button was. What installs as root
+        is asked by the window's root dialog, once, so not here as well."""
+        host = self.host_of(a)
+        removing = a["status"] in ("installed", "unreachable", "update-available")
+        verb = "Remove" if removing else "Install"
+        q = "%s %s%s?" % (verb, a.title, "" if host is None else " %s %s" % ("from" if removing else "for", host.title))
+        facts = " · ".join(x for x in (publisher(a["url"]), a["ver"] if a["ver"] != "-" else "",
+                                       scope_text(a.scope_list)) if x)
+        note = ("Its own settings stay." if removing else
+                "Installs %s first." % host.title if host is not None and not host.is_installed else a["desc"] if not top else "")
+
+        def go():
+            close()
+            self.run_action("uninstall" if removing else "install", [a["name"]], confirmed=True)
+        buttons = [("Cancel", None, close)]
+        if not top:
+            buttons.append(("Details", None, lambda: self.open_app(a["name"])))
+        buttons.append((verb, "destructive-action" if removing else "suggested-action", go))
+        return review_box(q, facts, note, buttons, top)
+
+    def open_button(self, app):
+        """Starts the app itself; None for one without a window of its own."""
+        info = self._launchers.get(app["name"])
+        if info is None:
+            return None
+        btn = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, tooltip_text="Open %s" % info.get_name())
+        btn.connect("clicked", lambda *_: self.launch(info))
+        return btn
+
+    def more_button(self, app, in_list=False):
+        """The rest of what can be done with an app, behind three dots."""
+        name = app["name"]
+        does = []
+        if in_list:
+            if name in self._launchers:
+                does.append(("open", "Open", lambda: self.launch(self._launchers.get(name))))
+            does.append(("details", "Details", lambda: self.open_app(name)))
+        if app["status"] in ("installed", "update-available"):
+            does.append(("reinstall", "Reinstall", lambda: self.run_action("install", [name])))
+        if app.is_installed:
+            does.append(("uninstall", "Uninstall…", lambda: self.run_action("uninstall", [name])))
+        if not does:
+            return None
+        menu, group = Gio.Menu(), Gio.SimpleActionGroup()
+        for key, text, call in does:
+            act = Gio.SimpleAction.new(key, None)
+            act.connect("activate", lambda _a, _p, c=call: c())
+            group.add_action(act)
+            menu.append(text, "row." + key)
+        btn = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="More",
+                             valign=Gtk.Align.CENTER)
+        btn.add_css_class("flat")
+        btn.insert_action_group("row", group)
+        return btn
 
     def _open_row(self, row):
-        if row.key == "updates:":
-            self.show_updates()
-        elif row.key == "activity:":
-            self.show_activity()
-        elif row.host is not None:
+        if row.host is not None:
             self.open_app(row.host["name"], hit=row.key)
         else:
             self.open_app(row.key)
 
     def _open_first(self):
         """Enter in the search opens the first result."""
-        rows = [r for r in self._rows() if not r.key.endswith(":")]
-        if words(self.search.get_text()) and rows:
-            self._open_row(rows[0])
-
-    def _clear(self):
-        self.search.set_text("")
-        self.set_category("")
+        if words(self.search.get_text()) and self.app_rows:
+            self._open_row(next(iter(self.app_rows.values())))
 
     def _focus_search(self):
-        self.split.set_show_content(False)
+        if self.page is not None or self.view in ("updates:", "activity:"):
+            self.show_view("all:")
+        self.split.set_show_content(True)
         self.search.grab_focus()
 
-    # ── right: what was chosen ───────────────────────────────────────────
-    def _show(self, key, widget, page=None):
-        self.shown, self.page = key, page
+    # ── what is on the right ─────────────────────────────────────────────
+    def _show(self, widget, page=None):
+        self.page = page
         self.content.set_child(widget)
         self.split.set_show_content(True)
         self._select()
+        self._show_back()
+
+    def show_view(self, key):
+        """Something chosen on the left."""
+        self._before = []
+        if key != self.view and self.search.get_text():
+            self.view = key         # first, so that clearing the search does not go to All Apps
+            self.search.set_text("")
+        self.view = key
+        self._to_top()
+        if key == "updates:":
+            self._fill_updates()
+            self._show(self.updates_stack)
+        elif key == "activity:":
+            self._fill_activity()
+            self._show(self.activity_stack)
+        else:
+            self._fill_apps()
+            self._show(self.apps_view)
 
     def open_app(self, name, hit=""):
         app = self._names.get(name)
         if app is None:
             return
-        if self.page is not None and self.shown == name:      # there already: only the mark moves
+        if self.page is not None and self.page.app["name"] == name:      # there already: only the mark moves
             if self.page.hit != hit:
                 self.page.hit = hit
                 self.page._build_top()
-            self._show(name, self.page, self.page)
             return
+        if self.page is not None:
+            self._before.append(self.page)
+        if self.came_from(name):                # one step back, not a circle
+            while self._before.pop().app["name"] != name:
+                pass
         page = AppPage(self, app, hit)
-        self._show(name, page, page)
+        self._show(page, page)
+
+    def came_from(self, name):
+        return any(p.app["name"] == name for p in self._before)
 
     def show_updates(self):
-        self._fill_updates()
-        self._show("updates:", self.updates_stack)
+        self.show_view("updates:")
 
     def show_activity(self):
-        self._fill_activity()
-        self._show("activity:", self.activity_stack)
+        self.show_view("activity:")
+
+    def back(self):
+        """To where you were before: from an add-on to its app, from an app to
+        the list it was opened from (a category, a search, Updates), as you
+        left it; in a narrow window, from there to the left side."""
+        if self._before:
+            page = self._before.pop()
+            page.hit = self.page.app["name"]
+            self._show(page, page)
+            page.sync()             # it may have been installed or updated meanwhile
+        elif self.page is not None:
+            name = self.page.app["name"]
+            widget = {"updates:": self.updates_stack, "activity:": self.activity_stack}.get(self.view, self.apps_view)
+            self._show(widget)
+            if widget is self.apps_view and name in self.app_rows:
+                self.app_rows[name].grab_focus()        # the arrow keys go on from here
+        elif self.split.get_collapsed():
+            self.split.set_show_content(False)
 
     def _show_back(self):
-        there = self.split.get_collapsed() and self.split.get_show_content()
+        narrow = self.split.get_collapsed()
+        there = self.split.get_show_content() if narrow else self.page is not None
         self.btn_back.set_visible(there)
-        self.brand.set_visible(not there)
+        self.brand.set_visible(not (narrow and there))
 
     def _set_narrow(self, narrow):
         self.narrow = narrow
@@ -2248,11 +2480,13 @@ class Window(Adw.ApplicationWindow):
         for b in self._spare:
             b.set_visible(not narrow)
         self.title.set_visible(not narrow)          # only ever says what is being checked
+        self.sort_drop.set_visible(not narrow)
         self.split.set_collapsed(narrow)
-        if narrow:
-            self.split.set_show_content(False)      # start with the list
+        self.split.set_show_content(True)
+        self._fill_apps()
         if self.page is not None:
             self.page._build_top()
+        self._show_back()
 
     @staticmethod
     def _column(width, spacing=18):
@@ -2273,7 +2507,7 @@ class Window(Adw.ApplicationWindow):
         if st == "installed":
             return None
         verb = "update" if st == "update-available" else "install"
-        btn = Gtk.Button(label={"update-available": "Update", "partial": "Complete"}.get(st, "Install"),
+        btn = Gtk.Button(label={"update-available": "Update", "partial": "Finish Install"}.get(st, "Install"),
                          valign=Gtk.Align.CENTER)
         btn.add_css_class(css)
         if st == "not-installed" and on_install is not None and not app.needs_root:
@@ -2333,6 +2567,10 @@ class Window(Adw.ApplicationWindow):
             if self.btn_updateall.get_parent() is not None:
                 self.btn_updateall.unparent()
             g = Adw.PreferencesGroup(title="%d update%s ready" % (len(ups), "" if len(ups) == 1 else "s"))
+            unasked = sum(a["status"] == "unreachable" for a in self._all())
+            g.set_description(" · ".join(x for x in (
+                "Checking for updates…" if checking else "Last checked: %s" % when_text(self._last_check) if self._last_check else "",
+                hero_idle_text(unasked) if unasked else "") if x))
             g.add_css_class("kiwi-group")
             g.set_header_suffix(self.btn_updateall)
             for a in ups:
@@ -2381,6 +2619,11 @@ class Window(Adw.ApplicationWindow):
         total, ticked = len(self._updates()), len(self._updates(ticked=True))
         self.btn_updateall.set_label(update_label(ticked, total))
         self.btn_updateall.set_sensitive(ticked > 0 and not self.busy)
+        self.btn_update_here.set_label(update_label(ticked, total))
+        self.btn_update_here.set_sensitive(ticked > 0 and not self.busy)
+        # it updates everything, so it is only where everything is listed
+        self.btn_update_here.set_visible(total > 0 and self.view in ("all:", "installed:")
+                                         and not words(self.search.get_text()))
 
     def _on_update_all(self, *_):
         self.run_action("update", [a["name"] for a in self._updates(ticked=True)])
@@ -2399,7 +2642,7 @@ class Window(Adw.ApplicationWindow):
             self.activity_box.remove(c)
         entries = read_activity(ACTIVITY_FILE)
         g = Adw.PreferencesGroup()
-        latest = set()
+        latest, known = set(), set()
         for e in entries:
             app = self._names.get(e["name"])
             title = app.title if app is not None else title_from(e["name"])
@@ -2415,12 +2658,28 @@ class Window(Adw.ApplicationWindow):
                 again.connect("clicked", lambda *_, v=e["verb"], n=e["name"]: self.run_action(v, [n]))
                 row.add_suffix(again)
             latest.add(e["name"])
+            if e["ok"]:
+                known.add(e["name"])
             if app is not None:
                 row.set_activatable(True)
                 row.connect("activated", lambda *_, n=e["name"]: self.open_app(n))
             g.add(row)
-        self.activity_box.append(g)
-        self.activity_stack.set_visible_child_name("list" if entries else "empty")
+        if entries:
+            self.activity_box.append(g)
+        # what changed before kiwi kept a record: all that is known is when
+        older = sorted(((last_change(a), a) for a in self._all() if a.is_installed and a["name"] not in known),
+                       key=lambda x: -x[0])
+        older = [(t, a) for t, a in older if t]
+        if older:
+            g = Adw.PreferencesGroup(title="Earlier", description="The last time each of these was installed or "
+                                     "updated, from before kiwi kept a record")
+            for t, a in older:
+                row = Adw.ActionRow(title=esc(" ".join((a.title, a["ver"]))), subtitle=when_text(t), activatable=True)
+                row.add_prefix(tile(a, small=True, scale=self.get_scale_factor()))
+                row.connect("activated", lambda *_, n=a["name"]: self.open_app(n))
+                g.add(row)
+            self.activity_box.append(g)
+        self.activity_stack.set_visible_child_name("list" if entries or older else "empty")
 
     # ── apps and their add-ons ───────────────────────────────────────────
     def _all(self):
@@ -2571,18 +2830,18 @@ class Window(Adw.ApplicationWindow):
                     b.set_sensitive(True)
                     b.add_css_class(b.kiwi_css)
         self._names = {a["name"]: a for a in self._all()}
+        entries = Gio.AppInfo.get_all()         # once, not once per app
+        found = ((a["name"], app_launcher(a, a["desktop_id"], entries)) for a in self._all())
+        self._launchers = {n: info for n, info in found if info is not None}
         if not partial:
             self._last_check = time.time()
         self._fill_side()
+        self._fill_apps()
         self._fill_updates(partial)
-        if self.shown == "activity:":
+        if self.view == "activity:":
             self._fill_activity()
         if self.page is not None:
             self.page.sync()
-        elif self.shown is None and self._names and not self.narrow:
-            first = next((r for r in self._rows() if not r.key.endswith(":")), None)
-            if first is not None:
-                self._open_row(first)
         if partial:              # the local half: the remotes are still being asked
             self.title.set_subtitle("Checking for updates…")
             return False

@@ -3,6 +3,35 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.5.0 — unreleased
+
+**Kiwi Apps: made for managing several apps.** 3.4.0's list on the left with
+one app on the right looked good and was slow to use.
+
+- All apps are in one wide list, each with its buttons in its row: Open,
+  Update, Install, and a menu with Reinstall, Uninstall and Details. Update All
+  is above the list.
+- The categories are always visible on the left, with the number of their
+  apps, next to All Apps, Installed, Updates and Activity. The button with the
+  category menu is gone.
+- A click on an app opens its page over the whole width. Back (the arrow,
+  Alt+Left or the mouse's back button) returns to where you were: the same
+  category, search and place in the list, or the app an add-on belongs to.
+- An app's details are always open.
+- Pictures have buttons for the previous and the next one.
+- Preferences shows whether apps are updated in the background, when that last
+  ran and whether it worked, and when it runs next, with a switch. Before, it
+  said "checks every 6 hours either way", also when the timer was off.
+- Updates says when it last checked. "Complete" is now "Finish Install".
+- Activity also shows when the apps were last changed that kiwi has no record
+  of yet. kiwi writes the record since 3.4.0, so after the update to it the
+  page was empty.
+
+**kiwi**
+
+- `kiwi list --porcelain` has a 20th field: the desktop entry that opens the
+  app (`DESKTOP_ID=` in the manifest).
+
 ## 3.4.0 — 2026-12-22
 
 **Kiwi Apps has a new window.**

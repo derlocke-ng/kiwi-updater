@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.5.0 — unreleased
+## 3.5.0 — 2026-12-22
 
 **Kiwi Apps: made for managing several apps.** 3.4.0's list on the left with
 one app on the right looked good and was slow to use.

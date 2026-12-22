@@ -3,6 +3,36 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.4.0 — unreleased
+
+**Kiwi Apps has a new window.**
+
+- The list of apps is on the left, with the search above it; the app you
+  choose is on the right. Before, apps were cards, and everything about one
+  was in a dialog.
+- The button next to the search picks a category and the order.
+- Add-ons are on the page of the app they belong to: Tor, VPN, Mysterium and
+  9Proxy under Kiwi Proxy. The search finds them and leads there.
+- An app's pictures are on its page, not folded away.
+- Install asks in place: what, from whom, which version, for whom.
+- **Updates** is a page. Tick what to update; what could not be checked, is
+  not complete or is pinned is listed below.
+- **Activity** is new: what was installed, updated and removed, also by the
+  background updates, and why something failed. A background update that failed
+  could only be found in the system's journal.
+- Catalogs moved into Preferences, as Sources.
+- Apps have titles: "Kiwi Kill Switch" instead of `kiwi-killswitch`
+  (`TITLE=` in the manifest; made from the name without it).
+- In a narrow window the list and the app take turns.
+
+**kiwi**
+
+- `kiwi install` over ssh without a terminal uses `sudo` when it needs no
+  password there. Otherwise it says that it needs a terminal (`ssh -t`),
+  instead of failing in a dialog nobody sees.
+- `kiwi list --porcelain` has two new fields at the end: the title, and the
+  app this one is an add-on of (`HOST=`).
+
 ## 3.3.0 — 2026-12-22
 
 **An update that fails leaves the old version working.**

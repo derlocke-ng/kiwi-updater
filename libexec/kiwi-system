@@ -12,7 +12,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.3.0
+KIWI_VERSION=3.4.0
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -290,7 +290,7 @@ safe_text() {
     LC_ALL=C sed 's/\x1b/^[/g; s/\xc2[\x80-\x9f]/?/g; s/[\x00-\x08\x0b-\x1f\x7f]/?/g'
 }
 info() { (( QUIET )) || printf '%s::%s %s\n' "$c_bold" "$c_off" "$*"; }
-warn() { printf '%swarning:%s %s\n' "$c_ylw" "$c_off" "$*" >&2; }
+warn() { [[ -n ${FIRST_WARNING:-} ]] || FIRST_WARNING="$*"; printf '%swarning:%s %s\n' "$c_ylw" "$c_off" "$*" >&2; }
 die()  { printf '%serror:%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
 
 
@@ -300,8 +300,19 @@ as_root() {
         "$@"
     elif [[ -t 0 ]] && command -v sudo >/dev/null 2>&1; then
         sudo "$@"
+    elif [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        # ssh without -t, a script: no terminal and no desktop to ask in, and
+        # sudo needs no password here
+        sudo -n "$@"
     elif command -v pkexec >/dev/null 2>&1; then
-        pkexec "$@"
+        local prc=0
+        pkexec "$@" || prc=$?
+        # 126 and 127 are pkexec's own: not allowed, or nobody to ask
+        if (( prc == 126 || prc == 127 )) && [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+            warn "this needs root, and there is no terminal here to ask for the password."
+            warn "  Run it in a terminal, or over ssh with one: ssh -t <computer> kiwi …"
+        fi
+        return "$prc"
     else
         die "need root privileges but neither sudo (tty) nor pkexec is available"
     fi
@@ -2598,6 +2609,22 @@ tally_line() { # -> one line on stdout, the states that need an answer with thei
     printf '%s\n' "$joined"
 }
 
+# What was done, for Kiwi Apps' Activity and for anybody who asks later: one
+# line per app, "time verb name result version who reason", tabs between. The
+# timer's runs are in it: until now a failed one was only in the journal.
+ACTIVITY_MAX=500
+FIRST_WARNING=""
+activity() { # verb url result(ok|failed) version
+    [[ $SIDE -ne 0 && $DRY_RUN -eq 0 ]] || return 0
+    local f="$USER_DATA_DIR/activity" who=you n
+    [[ ${KIWI_UNATTENDED:-0} == 1 ]] && who=timer
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$(dir_name "$2")" "$3" "${4:-}" "$who" \
+        "$([[ $3 == failed ]] && printf '%s' "${FIRST_WARNING//[[:cntrl:]]/ }" || true)" >> "$f" 2>/dev/null || return 0
+    n="$(wc -l < "$f")"
+    (( n <= ACTIVITY_MAX + 100 )) || { tail -n "$ACTIVITY_MAX" "$f" > "$f.new" && mv -f "$f.new" "$f"; }
+    return 0
+}
+
 update_one() { # scope url opts   (appends to global UPDATED array)
     local scope="$1" url="$2" opts="${3:-}"
     local name; name="$(app_name "$scope" "$url")"
@@ -2817,6 +2844,23 @@ collect_targets() { # all|names...
 # root. With hold=1 (an update, after the root halves): a user half whose root
 # half is not on its release waits for it, and that is a failure (decision D7):
 # refused, failed or left for a password, the two halves would differ.
+sys_version() { # url -> the version of its root part, from root's state file or its clone
+    local n; n="$(dir_name "$1")"
+    awk -F'\t' -v n="$n" '$1 == "app" && $2 == n { print $5; exit }' "$SYS_STATE" 2>/dev/null | grep . ||
+        installed_manifest_get "$(scope_dir system "$1")" VERSION ""
+}
+done_here() { # function scope url arg: run it, and note what became of it
+    local before after vb d; d="$(scope_dir "$2" "$3")"
+    vb="$(installed_manifest_get "$d" VERSION "")"; before="$(marker_sha "$d")"; FIRST_WARNING=""
+    if ! "$@"; then activity "${1%_one}" "$3" failed "$vb"; return 1; fi
+    after="$(marker_sha "$d")"
+    case "$1" in
+        uninstall_one) [[ -z $before ]] || activity uninstall "$3" ok "$vb" ;;
+        install_one)   activity install "$3" ok "$(manifest_get "$d" VERSION "")" ;;
+        # an update that found nothing to do is no news
+        update_one)    [[ $after == "$before" ]] || activity update "$3" ok "$(manifest_get "$d" VERSION "")" ;;
+    esac
+}
 dispatch_here() { # verb hold   (sets rc in dispatch)
     local verb="$1" hold="$2" i url opts t sha
     for i in "${!T_URL[@]}"; do
@@ -2850,9 +2894,9 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
             fi
         fi
         case "$verb" in
-            install)   install_one   "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
-            update)    update_one    "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
-            uninstall) uninstall_one "${T_SCOPE[$i]}" "$url" "${PURGE:-0}" || rc=1 ;;
+            install)   done_here install_one "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
+            update)    done_here update_one "${T_SCOPE[$i]}" "$url" "$opts" || rc=1 ;;
+            uninstall) done_here uninstall_one "${T_SCOPE[$i]}" "$url" "${PURGE:-0}" || rc=1 ;;
         esac
     done
 }
@@ -2914,11 +2958,11 @@ dispatch() { # verb extra_flag
     local rc=$rc_pre
     UPDATED=()
     # the root halves as they are now, to tell afterwards which ones moved
-    local -A sys_before=(); local si
-    if [[ $verb == update && $SIDE -ne 0 && ${#sys_names[@]} -gt 0 ]]; then
+    local -A sys_before=(); local si sm
+    if [[ $SIDE -ne 0 && ${#sys_names[@]} -gt 0 ]]; then
         for si in "${!T_URL[@]}"; do
-            [[ ${T_SCOPE[$si]} == system ]] && is_installed system "${T_URL[$si]}" &&
-                sys_before[${T_URL[$si]}]="$(marker_sha "$(scope_dir system "${T_URL[$si]}")")"
+            [[ ${T_SCOPE[$si]} == system && " ${sys_names[*]} " == *" $(app_name system "${T_URL[$si]}") "* ]] || continue
+            sys_before[${T_URL[$si]}]="$(is_installed system "${T_URL[$si]}" && marker_sha "$(scope_dir system "${T_URL[$si]}")" || echo none)"
         done
     fi
     # An update does the root halves first (FIXPLAN-2.10 R1): for an app with
@@ -3052,6 +3096,18 @@ dispatch() { # verb extra_flag
 
     for si in "${!T_URL[@]}"; do
         [[ ${T_SCOPE[$si]} == system && -n ${sys_before[${T_URL[$si]}]:-} ]] || continue
+        # for Activity: what root did, seen from here
+        sm="$(is_installed system "${T_URL[$si]}" && marker_sha "$(scope_dir system "${T_URL[$si]}")" || echo none)"
+        case "$verb:$sm" in
+            uninstall:none) activity uninstall "${T_URL[$si]}" ok "" ;;
+            install:none|uninstall:*)
+                FIRST_WARNING="its root part was not ${verb}ed: root refused, or nobody gave the password"
+                activity "$verb" "${T_URL[$si]}" failed "" ;;
+            install:*)      activity install "${T_URL[$si]}" ok "$(sys_version "${T_URL[$si]}")" ;;
+            update:*)       [[ $sm == "${sys_before[${T_URL[$si]}]}" ]] ||
+                                activity update "${T_URL[$si]}" ok "$(sys_version "${T_URL[$si]}")" ;;
+        esac
+        [[ $verb == update ]] || continue
         local st4 sh4
         st4="$(remote_target "${T_URL[$si]}" "${T_OPTS[$si]}" || true)"; st4="${st4%%$'\t'*}"
         if [[ -z $st4 ]]; then sh4=unchecked
@@ -3217,7 +3273,12 @@ cmd_list() {
             okey="${url%/}"; okey="${okey%.git}"; osrc="${orig[$okey]:-}"
             [[ -n ${origl[$osrc]+x} ]] || origl[$osrc]="$(origin_label "$osrc")"
             origin="${origl[$osrc]}"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            # 18: the name for people (manifest TITLE); 19: the app this one
+            # belongs to (HOST, or for a module the app it needs), as an add-on
+            local host="${MF[HOST]:-}"
+            [[ -n $host || " $comp_full " != *" module "* ]] || host="${MF[DEPENDS]%% *}"
+            [[ $host =~ $NAME_RE && $host != "$name" ]] || host=""
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "$name" "$scs" "$comp_full" "$status" "$ver" "$url" "$desc" "${tref:-}" \
                 "${MF[CATEGORY]:-}" \
                 "${MF[TAGS]:-}" "$dir" \
@@ -3225,7 +3286,8 @@ cmd_list() {
                 "$inst_scs" "$pin_ref" \
                 "${MF[ICON]:-}" \
                 "$origin" \
-                "$([[ $scs == *system* ]] && { root_will_know "$url" && echo 1 || echo 0; } || true)"
+                "$([[ $scs == *system* ]] && { root_will_know "$url" && echo 1 || echo 0; } || true)" \
+                "${MF[TITLE]:-}" "$host"
         else
             local col=""
             [[ $status == update-available ]] && col="$c_ylw"

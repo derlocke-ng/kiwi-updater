@@ -129,17 +129,48 @@ password. What root may install, and when it asks, is described in
 
 ## Kiwi Apps (the desktop app)
 
-`kiwi-gui` shows the same apps as `kiwi list`. You can search, filter by
-status and category, and open an app for its details: icon, screenshots,
-README, dependencies, and the installer and update diff before they run. Pins
-can be set there too. An installed app with a desktop window (`gui` in its
-manifest's `COMPONENTS`) has an **Open** button there that starts it.
+`kiwi-gui` shows the same apps as `kiwi list`. On the left are the search and
+the list: **Updates**, **Activity**, what is installed, and what is available.
+On the right is the app you chose: its publisher and version, what to do with
+it now (Install, Update, or **Open** for an app with a window), and its
+add-ons.
 
-![Kiwi Apps: the app list, filtered by category, everything up to date](images/kiwi-apps.png)
+![Kiwi Apps with Kiwi Proxy open: the list of apps on the left, its providers with an Install button each on the right](images/kiwi-apps.png)
 
-![An app's details: version, license, what it installs inside and outside your home directory](images/kiwi-apps-details.png)
+The button next to the search shows only one **category**, or changes the
+**order**: installed first, by name, or by category with a section for each.
+The chosen category stays above the list; a click takes it off.
 
-![Further down the details: pin to a tag, read the installer and the README before you install](images/kiwi-apps-installer.png)
+**Add-ons**, such as the providers of Kiwi Proxy, are on the page of the app
+they belong to, not in the list. The search finds them too, and leads to that
+page with the add-on marked. **Installed** next to an add-on offers to remove
+it.
+
+**Install** asks in place first: what, from whom, which version, and for whom.
+**Details** opens the add-on's own page. An app with a part that installs as
+root gets a dialog that says why and names the release and its commit.
+
+![The question before an add-on is installed, below its row](images/kiwi-apps-question.png)
+
+Pictures of the app follow, if it has some; a click shows them full size.
+**App details**, at the end of the page, unfolds the rest: license and
+signature, what the app installs inside and outside your home
+directory, what it needs, its installer, what an update changes, the README,
+and the field that pins it to a version.
+
+![App details: version, license, signed releases, what it installs](images/kiwi-apps-details.png)
+
+**Updates** lists what is new, from which version to which. Untick what should
+wait; the button says how many it updates. Apps that could not be checked,
+were not installed completely or are pinned are listed below.
+
+![The Updates page with one update ready](images/kiwi-apps-updates.png)
+
+**Activity** shows what was installed, updated and removed, also by the
+background updates, and why something failed, with **Retry**. It reads
+`~/.local/share/kiwi-updater/activity`, which `kiwi` writes.
+
+In a narrow window the list comes first, and an app opens in its place.
 
 Clicks are queued: install several apps in a row and they run one after the
 other, in as few password prompts as possible. The list first shows what is
@@ -154,7 +185,7 @@ The gear button opens Preferences:
 - **Updates**: "Check while open" — Kiwi Apps checks for updates by itself
   every minute, 5, 15 or 30 minutes, or every hour while its window is open,
   the same as pressing Refresh. It only shows what is new; you still press
-  Update. The default is to check only when you press Refresh. A check never
+  Update. The default is to check when you open it and when you press Refresh. A check never
   starts while an install or update is running.
 - **Packages**: what kiwi does when an app needs a package this system does
   not have (the `auto-deps` setting, see [Settings](#settings)). Kiwi Apps
@@ -177,13 +208,14 @@ These choices are in `~/.config/kiwi-updater/settings.json` and
 
 ![Preferences: Packages, Appearance (app icon and style) and Window](images/kiwi-apps-preferences.png)
 
-The Catalogs button at the left of the header adds and removes catalogs,
-like `kiwi catalog add` and `remove` (see [Catalogs](catalogs.md)).
+**Sources**, the second page of Preferences and an entry in the menu (☰), adds
+and removes catalogs, like `kiwi catalog add` and `remove` (see
+[Catalogs](catalogs.md)).
 
-The menu (☰) has "Check This Install", which runs `kiwi doctor` and shows
+The menu also has "Check This Install", which runs `kiwi doctor` and shows
 what it found, then Help and About.
 
-![The Catalogs dialog: a field for a catalog's git URL and the registered kiwi-catalog](images/kiwi-apps-catalogs.png)
+![Preferences, Sources: the registered Kiwi catalog and a field for another one](images/kiwi-apps-sources.png)
 
 Kiwi Apps needs GTK 4 and libadwaita 1.5 or newer. It uses the `kiwi` command
 for everything, so whatever it shows, `kiwi` can do from a terminal.
@@ -275,7 +307,8 @@ kiwi also reads these environment variables. Root ignores all of them except
   | 6 | repository URL | 15 | icon (manifest `ICON`) |
   | 7 | description | 16 | where the entry comes from |
   | 8 | release it would update to | 17 | root lists this source (`1`/`0`; empty for user-only apps) |
-  | 9 | category | | |
+  | 9 | category | 18 | title (manifest `TITLE`) |
+  | | | 19 | the app it is an add-on of |
 
   Status is one of `installed`, `update-available`, `partial`,
   `not-installed`, `unreachable`.

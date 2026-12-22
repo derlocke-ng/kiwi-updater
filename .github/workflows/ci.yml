@@ -19,12 +19,14 @@ jobs:
       - name: Kiwi Apps parses, and imports with GTK 4 and libadwaita
         run: |
           python3 -m py_compile gui/kiwi-gui && python3 -m compileall -q src
-          sudo apt-get update -q && sudo apt-get install -y -q python3-gi gir1.2-adw-1 gir1.2-gdkpixbuf-2.0
+          sudo apt-get update -q && sudo apt-get install -y -q python3-gi gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 xvfb adwaita-icon-theme
           PYTHONPATH=src python3 -c "import kiwi_apps.ui.main"
       - name: Kiwi Apps' settings move out of gui.conf
         run: bash tests/gui-settings.sh
       - name: Kiwi Apps' job logic
         run: bash tests/gui-jobs.sh
+      - name: Kiwi Apps' window, on a virtual display
+        run: bash tests/gui-window.sh
       - name: release gate — version agrees, scripts executable in git
         run: bash tests/check-version.sh
 

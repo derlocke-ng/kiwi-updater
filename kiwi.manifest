@@ -7,7 +7,7 @@ CATEGORY=System
 # from kiwi-icons (svg/classic/kiwi-updater.svg); install.sh installs the same
 # file as the desktop icon under the app id
 ICON=data/icons/eu.kiwinetwork.KiwiUpdater.svg
-TAGS=updater installer catalog apps
+TAGS=kiwi-apps updater installer catalog apps store
 SCREENSHOTS=docs/images/kiwi-apps.png docs/images/kiwi-apps-details.png docs/images/kiwi-apps-preferences.png docs/images/kiwi-apps-catalogs.png
 SCOPES=user
 HOMEPAGE=https://github.com/derlocke-ng/kiwi-updater

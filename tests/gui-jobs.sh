@@ -60,6 +60,75 @@ check("each source is its own `kiwi add --system -- URL`",
       [j["args"] for j in w.jobs] == [["add", "--system", "--", "https://a.test/x.git"],
                                       ["add", "--system", "--", "https://a.test/y.git"]])
 
+# ---- search: the names people type (fixed plan, Kiwi Apps) ----
+def app(name, tags="", desc="", cat="", url="https://github.com/someone/x.git", status="not-installed"):
+    return main.App({"name": name, "tags": tags, "desc": desc, "category": cat, "url": url,
+                     "status": status, "comp": "cli", "scopes": "user", "installed_scopes": ""})
+
+
+manifest = dict(l.split("=", 1) for l in open("kiwi.manifest") if "=" in l and l[0] != "#")
+apps = {"Kiwi Apps": app("kiwi-updater", manifest["TAGS"].strip())}
+for title, name in (("Kiwi Fox", "kiwi-fox"), ("Kiwi Proxy", "kiwi-proxy"), ("Kiwi Custodia", "kiwi-custodia"),
+                    ("GNOME Monitor", "gnome-monitor"), ("Kiwi Server", "kiwi-server"),
+                    ("Kiwi Agent", "kiwi-agent"), ("Kiwi Kill Switch", "kiwi-killswitch"),
+                    ("Kiwi Hotspot", "kiwi-hotspot"), ("Fullscreen Avoider", "fullscreen-avoider-ng"),
+                    ("Syncman", "syncman"), ("Ensconce", "ensconce")):
+    apps[title] = app(name)
+check("search: every app is found by its title, its command name and without word breaks",
+      all(a.matches(t) and a.matches(a["name"]) and a.matches(t.replace(" ", "").upper())
+          for t, a in apps.items()))
+check("search: a title finds one app, not its relatives",
+      [t for t, a in apps.items() if a.matches("Kiwi Fox")] == ["Kiwi Fox"])
+a = app("tool", "vpn dns", "Bloqué les fuites réseau", "Security ", "git@github.com:Some-One/tool.git")
+check("search: words in any order, accents, category and publisher",
+      all(a.matches(t) for t in ("dns bloque", "réseau", "security", "some-one", "", "  "))
+      and not a.matches("dns printer") and not a.matches("--"))
+check("publisher: from https and ssh addresses, none from a local path of one part",
+      [main.publisher(u) for u in ("https://github.com/a/b.git", "git@github.com:a/b.git", "/b.git")] == ["a", "a", ""])
+check("category: case and spaces do not make another one",
+      {app("x", cat=c).category for c in ("Security", "security ", " SECURITY")} == {"security"})
+
+
+# ---- "Update All" is what the filters show ----
+class Btn:
+    def set_label(self, t): self.label = t
+    def set_visible(self, v): self.visible = v
+
+
+class Txt:
+    def __init__(self, t=""): self.t = t
+    def get_text(self): return self.t
+
+
+class Sel:
+    def get_selected(self): return 0
+
+
+class Upd:
+    _on_update_all, _updates, _match, _update_buttons = (
+        vars(Win)[n] for n in ("_on_update_all", "_updates", "_match", "_update_buttons"))
+
+    def __init__(self, term="", category=""):
+        self.search, self.f_status, self.category, self.done = Txt(term), Sel(), category, None
+        self.btn_updateall, self.hero_btn = Btn(), Btn()
+
+    def _all(self):
+        return [app("alpha", cat="Files", status="update-available"), app("alphorn", cat="files", status="installed"),
+                app("beta", cat="System", status="update-available")]
+
+    def run_action(self, verb, names): self.done = (verb, names)
+
+
+u = Upd(); u._on_update_all(); u._update_buttons()
+check("update all: no filter, every update", u.done == ("update", ["alpha", "beta"]) and u.hero_btn.label == "Update All")
+u = Upd(term="alph"); u._on_update_all(); u._update_buttons()
+check("update all: with a search, only what is shown, and the button says so",
+      u.done == ("update", ["alpha"]) and u.btn_updateall.label == "Update 1 Shown")
+u = Upd(category="files"); u._on_update_all()
+check("update all: with a category, only that category", u.done == ("update", ["alpha"]))
+u = Upd(term="alphorn"); u._update_buttons()
+check("update all: nothing shown to update, no button", not u.hero_btn.visible and not u.btn_updateall.visible)
+
 # ---- a refresh that failed is not an empty listing (fixplan N11) ----
 import subprocess
 
@@ -72,6 +141,36 @@ class P:
 def boom(*a, **k):
     raise subprocess.TimeoutExpired("kiwi", 600)
 
+
+# ---- a setting is what kiwi confirmed ----
+KEYS = ["ask", "yes", "no"]
+
+
+class Kiwi:
+    """`kiwi config auto-deps [value]`: rc of a write, and whether it sticks."""
+    def __init__(self, value="ask", rc=0, sticks=True):
+        self.value, self.rc, self.sticks = value, rc, sticks
+
+    def __call__(self, cmd, **k):
+        if len(cmd) == 4:
+            if self.sticks:
+                self.value = cmd[3]
+            return P(self.rc)
+        return P(0, self.value + "\n")
+
+
+check("setting: read", main.read_auto_deps("kiwi", KEYS, Kiwi("yes")) == ("yes", None))
+check("setting: a failed read is unknown, not the default",
+      [main.read_auto_deps("kiwi", KEYS, r)[0] for r in (lambda *a, **k: P(1), lambda *a, **k: P(0, "?"), boom)] == [None] * 3)
+check("setting: a write counts when it reads back", main.write_auto_deps("kiwi", "no", KEYS, Kiwi()) == ("no", None))
+v, e = main.write_auto_deps("kiwi", "no", KEYS, Kiwi("ask", 1, False))
+check("setting: a write that failed without a word is still an error", v == "ask" and bool(e))
+v, e = main.write_auto_deps("kiwi", "no", KEYS, Kiwi("ask", 0, False))
+check("setting: a write that did not stick is an error", v == "ask" and bool(e))
+check("catalogs: rows", main.read_catalogs("kiwi", lambda *a, **k: P(0, "N\tU\t3\tD\nbad\nN2\tU2\n"))
+      == ([("N", "U", "3", "D"), ("N2", "U2", "?", "")], None))
+check("catalogs: a failure is not an empty list", main.read_catalogs("kiwi", lambda *a, **k: P(1, "", "x\nboom"))
+      == ([], "boom") and main.read_catalogs("kiwi", boom)[1])
 
 check("listing: exit 0 gives its output and no error",
       main.run_listing("kiwi", "--check", run=lambda *a, **k: P(0, "row\n")) == ("row\n", None))

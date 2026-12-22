@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.4.0 — unreleased
+## 3.4.0 — 2026-12-22
 
 **Kiwi Apps has a new window.**
 

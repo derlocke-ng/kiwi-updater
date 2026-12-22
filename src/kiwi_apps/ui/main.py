@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import threading
+import unicodedata
 
 import gi
 
@@ -46,7 +47,7 @@ from gi.repository import Gtk, Adw, Gio, GLib, GObject, Gdk, GdkPixbuf, Pango  #
 if (Adw.get_major_version(), Adw.get_minor_version()) < (1, 5):
     _no_gui("this system has libadwaita %d.%d" % (Adw.get_major_version(), Adw.get_minor_version()))
 
-from .. import APP_ID, INFO, migrate  # noqa: E402
+from .. import APP_ID, INFO, ORG, migrate  # noqa: E402
 from ..kit import geometry, icon  # noqa: E402
 from ..kit import header as kit_header  # noqa: E402
 from ..kit.prefs import Preferences  # noqa: E402
@@ -70,7 +71,7 @@ esc = GLib.markup_escape_text
 # How often an open Kiwi Apps checks for updates by itself, in minutes; 0 is
 # never. A check asks every app's repository (`kiwi list --check`), which takes
 # seconds and costs each host a request, so the shortest interval is a minute.
-REFRESH_CHOICES = [(0, "Only when you press Refresh"), (1, "Every minute"),
+REFRESH_CHOICES = [(0, "When opened, and on Refresh"), (1, "Every minute"),
                    (5, "Every 5 minutes"), (15, "Every 15 minutes"),
                    (30, "Every 30 minutes"), (60, "Every hour")]
 
@@ -235,12 +236,21 @@ _MD_IMG = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 def _md_inline(s):
     """Inline markdown to Pango markup. Escaped FIRST, so nothing in the
     document can inject markup — only then are the markers turned into tags."""
-    s = _MD_IMG.sub("", s)
-    s = esc(s)
-    s = _MD_CODE.sub(r"<tt>\1</tt>", s)
-    s = _MD_BOLD.sub(r"<b>\1</b>", s)
-    s = _MD_ITAL.sub(r"<i>\1</i>", s)
-    s = _MD_LINK.sub(r"<u>\1</u>", s)
+    plain = esc(_MD_IMG.sub("", s))
+    out = []
+    # code spans are what they are: a ** inside one is two stars
+    for i, part in enumerate(_MD_CODE.split(plain)):
+        if i % 2:
+            out.append("<tt>%s</tt>" % part)
+            continue
+        part = _MD_BOLD.sub(r"<b>\1</b>", part)
+        part = _MD_ITAL.sub(r"<i>\1</i>", part)
+        out.append(_MD_LINK.sub(r"<u>\1</u>", part))
+    s = "".join(out)
+    try:                        # markers that cross give tags that cross
+        Pango.parse_markup(s, -1, "\0")
+    except GLib.Error:
+        return plain
     return s
 
 
@@ -639,10 +649,96 @@ def run_listing(kiwi, flag, run=subprocess.run):
     return p.stdout or "", None
 
 
+def words(text):
+    """Text as search compares it: lower case, accents and punctuation gone."""
+    t = unicodedata.normalize("NFKD", text or "").casefold()
+    return " ".join(re.findall(r"[^\W_]+", "".join(c for c in t if not unicodedata.combining(c))))
+
+
+def search_match(term, names, text):
+    """Does an app match what was typed? `names` are its name and tags, `text`
+    everything else. People type "Kiwi Fox", "kiwifox" and "kiwi-fox" for the
+    same app, so a name also matches with its word breaks ignored; otherwise
+    every typed word has to occur somewhere."""
+    want = words(term)
+    if not want:
+        return not (term or "").strip()
+    joined = want.replace(" ", "")
+    if any(joined in words(n).replace(" ", "") for n in names):
+        return True
+    hay = " ".join([words(n) for n in names] + [words(text)])
+    return all(w in hay for w in want.split())
+
+
+def publisher(url):
+    """The account an app's repository belongs to, from its address."""
+    parts = [x for x in re.split(r"[/:]", re.sub(r"^[a-z+]+://", "", url or "")) if x]
+    return parts[-2] if len(parts) >= 3 else ""
+
+
+def read_auto_deps(kiwi, keys, run=subprocess.run):
+    """kiwi's auto-deps setting -> (value, error). A value only when kiwi
+    exited 0 and answered with one of the known ones."""
+    try:
+        p = run([kiwi, "config", "auto-deps"], capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=30)
+    except Exception as e:  # noqa: BLE001
+        return None, str(e) or e.__class__.__name__
+    v = (p.stdout or "").strip()
+    if p.returncode != 0 or v not in keys:
+        last = (p.stderr or "").strip().splitlines()
+        return None, last[-1] if last else "kiwi gave no usable answer"
+    return v, None
+
+
+def write_auto_deps(kiwi, key, keys, run=subprocess.run):
+    """Set auto-deps, then read it back -> (value now in force or None, error)."""
+    try:
+        p = run([kiwi, "config", "auto-deps", key], capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=30)
+        last = (p.stderr or p.stdout or "").strip().splitlines()
+        err = None if p.returncode == 0 else (last[-1] if last else "kiwi exited with %d" % p.returncode)
+    except Exception as e:  # noqa: BLE001
+        err = str(e) or e.__class__.__name__
+    now, rerr = read_auto_deps(kiwi, keys, run)
+    if err is None and now != key:
+        err = rerr or "kiwi still says %s" % now
+    return now, err
+
+
+def read_catalogs(kiwi, run=subprocess.run):
+    """`kiwi catalog list` -> ([(name, url, count, description)], error)."""
+    try:
+        p = run([kiwi, "catalog", "list", "--porcelain"], capture_output=True, text=True,
+                stdin=subprocess.DEVNULL, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return [], str(e) or e.__class__.__name__
+    if p.returncode != 0:
+        last = (p.stderr or "").strip().splitlines()
+        return [], last[-1] if last else "kiwi exited with %d" % p.returncode
+    rows = []
+    for line in (p.stdout or "").splitlines():
+        f = line.split("\t")
+        if len(f) >= 2:
+            rows.append((f[0], f[1], f[2] if len(f) > 2 else "?", f[3] if len(f) > 3 else ""))
+    return rows, None
+
+
+def category_label(raw):
+    """A category as it is shown: its first letter upper case, spaces tidied."""
+    t = " ".join((raw or "").split())
+    return t[:1].upper() + t[1:]
+
+
+def update_label(shown, total):
+    """What the update button says: "All" only when it means all."""
+    return "Update All" if shown == total else "Update %d Shown" % shown
+
+
 def root_plan(info_porcelain):
     """From `kiwi info --porcelain`: (apps that also install as root,
     {scope: (commit, release)} of what each part would be installed at)."""
-    also, target, ref = [], {}, {}
+    also, target, ref, come = [], {}, {}, {}
     for line in info_porcelain.splitlines():
         k, _, v = line.partition("=")
         if k == "depends_installs_system":
@@ -651,14 +747,24 @@ def root_plan(info_porcelain):
             target[k[7:]] = v
         elif k in ("target_ref_user", "target_ref_system"):
             ref[k[11:]] = v
-    return also, {sc: (sha, ref.get(sc, "")) for sc, sha in target.items()}
+        elif k == "depends_target_system":
+            come = dict(x.split("=", 1) for x in v.split() if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*=[0-9a-f]{40,64}", x))
+    plan = {sc: (sha, ref.get(sc, "")) for sc, sha in target.items()}
+    if come:
+        plan["also"] = come
+    return also, plan
+
+
+def also_expected(shown):
+    """The apps that come along as root, as entries of their own for --expect."""
+    return {n: {"system": (sha, "")} for plan in shown.values() for n, sha in plan.get("also", {}).items()}
 
 
 def expect_args(shown):
     """{app: {scope: (commit, release)}} -> the values of kiwi's --expect."""
     return ["%s:%s=%s" % (name, sc, rel[0])
             for name, scopes in sorted(shown.items()) for sc, rel in sorted(scopes.items())
-            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)]
+            if sc in ("user", "system") and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)]
 
 
 def hero_idle_text(unreachable, checking=False):
@@ -772,9 +878,15 @@ class App(GObject.Object):
         return bool(self.installed_list) or \
             self["status"] in ("installed", "partial", "update-available", "unreachable")
 
-    def haystack(self):
-        return " ".join((self["name"], self["desc"], self["tags"],
-                         self["category"], self["comp"])).lower()
+    def matches(self, term):
+        return search_match(term, [self["name"]] + self["tags"].split(),
+                            " ".join((self["desc"], self["category"], self["comp"],
+                                      publisher(self["url"]))))
+
+    @property
+    def category(self):
+        """The category as an ID: "Security", "security " and "SECURITY" are one."""
+        return " ".join(self["category"].split()).casefold()
 
 
 class ReadmeDialog(Adw.Dialog):
@@ -1330,15 +1442,11 @@ class CatalogDialog(Adw.Dialog):
         tb = Adw.ToolbarView(content=scroller)
         tb.add_top_bar(Adw.HeaderBar())
         self.set_child(tb)
+        self._asked = 0
+        self._build()
         self.reload()
 
-    def reload(self):
-        child = self.box.get_first_child()
-        while child:
-            nxt = child.get_next_sibling()
-            self.box.remove(child)
-            child = nxt
-
+    def _build(self):
         add = Adw.PreferencesGroup(
             title="Add a catalog",
             description="A catalog is a git repo listing apps. Adding one lets "
@@ -1351,39 +1459,66 @@ class CatalogDialog(Adw.Dialog):
         add.add(self.entry)
         self.box.append(add)
 
-        g = Adw.PreferencesGroup(title="Registered")
-        rows = 0
-        try:
-            out = subprocess.run([self.win.kiwi, "catalog", "list", "--porcelain"],
-                                 capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60).stdout
-        except Exception as e:  # noqa: BLE001
-            out = ""
-            self.win.append_log("catalog list failed: %s\n" % e)
-        for line in out.splitlines():
-            p = line.split("\t")
-            if len(p) < 2:
-                continue
-            name, url = p[0], p[1]
-            count = p[2] if len(p) > 2 else "?"
-            desc = p[3] if len(p) > 3 else ""
-            row = Adw.ActionRow(title=GLib.markup_escape_text(name))
-            row.set_subtitle(GLib.markup_escape_text(
-                "%s app(s)  ·  %s" % (count, desc or url)))
-            row.set_subtitle_lines(2)
-            rm = Gtk.Button(icon_name=ui_icon("user-trash-symbolic", "user-trash"),
-                            valign=Gtk.Align.CENTER,
-                            tooltip_text="Remove this catalog")
-            rm.add_css_class("flat")
-            rm.add_css_class("error")
-            rm.connect("clicked", lambda _b, u=url, n=name: self._remove(u, n))
-            row.add_suffix(rm)
-            g.add(row)
-            rows += 1
-        if not rows:
-            g.add(Adw.ActionRow(
-                title="No catalogs yet",
-                subtitle="Nothing is listed until you add one"))
-        self.box.append(g)
+        self.group = Adw.PreferencesGroup(title="Registered")
+        self.box.append(self.group)
+        self._rows = []
+
+    def reload(self):
+        """Ask kiwi for the list off the main thread: it can take up to a
+        minute, and the whole window stood still for it. The rows on screen
+        stay until an answer replaces them, and only the newest question's
+        answer counts."""
+        self._asked += 1
+        mine = self._asked
+        self.group.set_description("Reading the list…")
+
+        def worker():
+            rows, err = read_catalogs(self.win.kiwi)
+            GLib.idle_add(self._show, mine, rows, err)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show(self, asked, rows, err):
+        if asked != self._asked:
+            return False
+        if err is not None:
+            self.win.append_log("catalog list failed: %s\n" % err)
+            self.group.set_description("")
+            for r in [r for r in self._rows if getattr(r, "kiwi_error", False)]:
+                self.group.remove(r)
+                self._rows.remove(r)
+            row = Adw.ActionRow(title="The list could not be read",
+                                subtitle=esc(err), subtitle_lines=2)
+            row.kiwi_error = True
+            again = Gtk.Button(label="Retry", valign=Gtk.Align.CENTER)
+            again.connect("clicked", lambda *_: self.reload())
+            row.add_suffix(again)
+            self._put([row], keep=True)
+            return False
+        self.group.set_description("")
+        self._put([self._row(*r) for r in rows] or [Adw.ActionRow(
+            title="No catalogs yet", subtitle="Nothing is listed until you add one")])
+        return False
+
+    def _put(self, rows, keep=False):
+        if not keep:
+            for r in self._rows:
+                self.group.remove(r)
+            self._rows = []
+        for r in rows:
+            self.group.add(r)
+            self._rows.append(r)
+
+    def _row(self, name, url, count, desc):
+        row = Adw.ActionRow(title=esc(name))
+        row.set_subtitle(esc("%s app(s)  ·  %s" % (count, desc or url)))
+        row.set_subtitle_lines(2)
+        rm = Gtk.Button(icon_name=ui_icon("user-trash-symbolic", "user-trash"),
+                        valign=Gtk.Align.CENTER, tooltip_text="Remove this catalog")
+        rm.add_css_class("flat")
+        rm.add_css_class("error")
+        rm.connect("clicked", lambda *_: self._remove(url, name))
+        row.add_suffix(rm)
+        return row
 
     def _add(self, url):
         if not url:
@@ -1506,53 +1641,67 @@ class PreferencesDialog(Preferences):
         self.win.settings.set("refresh_minutes", minutes)
         self.win.set_auto_refresh(minutes)
         self.add_toast(Adw.Toast(
-            title="Kiwi Apps checks only when you press Refresh" if not minutes
+            title="Kiwi Apps checks when you open it and when you press Refresh" if not minutes
             else "Kiwi Apps checks for updates %s while it is open"
             % dict(REFRESH_CHOICES)[minutes].lower()))
 
     # ── packages ──────────────────────────────────────────────────────────
     def _build_packages(self, grp):
         self.deps_row = Adw.ComboRow(
-            title="Missing packages",
-            model=Gtk.StringList.new([label for _k, label, _s in self.AUTO_DEPS]))
-        self.deps_row.set_sensitive(False)          # until kiwi has answered
-        self._deps_loading = True
+            title="Missing packages", model=Gtk.StringList.new(["…"]))
+        self.deps_retry = Gtk.Button(label="Retry", valign=Gtk.Align.CENTER, visible=False)
+        self.deps_retry.connect("clicked", lambda *_: self._deps_load())
+        self.deps_row.add_suffix(self.deps_retry)
+        self._deps_value = None                     # what kiwi last confirmed
+        self._deps_setting = False                  # the row is moved by us
         self.deps_row.connect("notify::selected", self._deps_changed)
         grp.add(self.deps_row)
-        threading.Thread(target=self._deps_load, daemon=True).start()
+        self._deps_load()
 
-    def _deps_load(self):
-        try:
-            v = subprocess.run([self.kiwi, "config", "auto-deps"], capture_output=True,
-                               text=True, stdin=subprocess.DEVNULL, timeout=30).stdout.strip()
-        except Exception:  # noqa: BLE001
-            v = ""
-
-        def set_it():
-            keys = [k for k, _l, _s in self.AUTO_DEPS]
-            i = keys.index(v) if v in keys else 0
-            self.deps_row.set_selected(i)
-            self.deps_row.set_subtitle(self.AUTO_DEPS[i][2])
-            self.deps_row.set_sensitive(True)
-            self._deps_loading = False
-            return False
-        GLib.idle_add(set_it)
-
-    def _deps_changed(self, *_):
-        if self._deps_loading:
-            return
-        key, _label, sub = self.AUTO_DEPS[self.deps_row.get_selected()]
-        self.deps_row.set_subtitle(sub)
+    def _deps_ask(self, ask):
+        """Run ask() -> (value, error) off the main thread. The row cannot be
+        used meanwhile, so there is one question at a time and no answer can
+        be older than the choice on screen."""
+        self.deps_row.set_sensitive(False)
+        self.deps_retry.set_visible(False)
 
         def work():
-            try:
-                p = subprocess.run([self.kiwi, "config", "auto-deps", key], capture_output=True,
-                                   text=True, stdin=subprocess.DEVNULL, timeout=30)
-                err = None if p.returncode == 0 else (p.stderr or p.stdout).strip()
-            except Exception as e:  # noqa: BLE001
-                err = str(e)
-            GLib.idle_add(self._toast, f"Not saved: {err}" if err else "Saved")
+            GLib.idle_add(self._deps_answer, *ask())
         threading.Thread(target=work, daemon=True).start()
+
+    def _deps_load(self):
+        keys = [k for k, _l, _s in self.AUTO_DEPS]
+        self._deps_ask(lambda: read_auto_deps(self.kiwi, keys) + (False,))
+
+    def _deps_changed(self, *_):
+        keys = [k for k, _l, _s in self.AUTO_DEPS]
+        if self._deps_setting or self._deps_value is None:
+            return
+        key = keys[self.deps_row.get_selected()]
+        if key != self._deps_value:
+            self._deps_ask(lambda: write_auto_deps(self.kiwi, key, keys) + (True,))
+
+    def _deps_answer(self, value, err, wrote):
+        """Show what kiwi confirmed, never a guess: a read that failed used to
+        show "Ask first", and a write that failed silently said "Saved"."""
+        self._deps_value = value
+        # the choices are there only once the value is known: the row always
+        # shows one of its entries as chosen
+        self._deps_setting = True
+        if value is None:
+            self.deps_row.set_model(Gtk.StringList.new(["Unknown"]))
+            self.deps_row.set_subtitle(esc("Could not be read: %s" % err))
+        else:
+            i = [k for k, _l, _s in self.AUTO_DEPS].index(value)
+            self.deps_row.set_model(Gtk.StringList.new([label for _k, label, _s in self.AUTO_DEPS]))
+            self.deps_row.set_selected(i)
+            self.deps_row.set_subtitle(self.AUTO_DEPS[i][2])
+        self._deps_setting = False
+        self.deps_retry.set_visible(value is None)
+        self.deps_row.set_sensitive(True)
+        if wrote:
+            self._toast("Not saved: %s" % err if err else "Saved")
+        return False
 
     def _toast(self, text):
         self.toast(text)
@@ -1660,6 +1809,7 @@ class Window(Adw.ApplicationWindow):
                 max_children_per_line=12, margin_start=12, margin_end=12,
                 margin_bottom=10)
         self.category = ""
+        self._asking = set()    # apps whose root dialog is being prepared
         self._chips = []
 
         # ---- hero ----
@@ -1801,12 +1951,23 @@ class Window(Adw.ApplicationWindow):
         return [self.store.get_item(i) for i in range(self.store.get_n_items())]
 
     def _on_update_all(self, *_):
-        self.run_action("update", [a["name"] for a in self._all()
-                                   if a["status"] == "update-available"])
+        self.run_action("update", [a["name"] for a in self._updates(shown=True)])
+
+    def _updates(self, shown=False):
+        """The apps with an update; with `shown`, those the filters let through."""
+        return [a for a in self._all() if a["status"] == "update-available"
+                and (not shown or self._match(a))]
+
+    def _update_buttons(self):
+        """The two update buttons act on what is listed, and say so: with a
+        search or a filter on, "Update All" also updated the apps it hid."""
+        total, shown = len(self._updates()), len(self._updates(shown=True))
+        for b in (self.btn_updateall, self.hero_btn):
+            b.set_label(update_label(shown, total))
+            b.set_visible(shown > 0)
 
     def _match(self, app, *_):
-        term = self.search.get_text().strip().lower()
-        if term and term not in app.haystack():
+        if not app.matches(self.search.get_text()):
             return False
         sel = self.f_status.get_selected()
         if sel == 1 and not app.is_installed:
@@ -1815,7 +1976,7 @@ class Window(Adw.ApplicationWindow):
             return False
         if sel == 3 and app.is_installed:
             return False
-        if self.category and app["category"] != self.category:
+        if self.category and app.category != self.category:
             return False
         return True
 
@@ -1827,14 +1988,15 @@ class Window(Adw.ApplicationWindow):
             ka = (order.get(a["status"], 9), a["name"].lower())
             kb = (order.get(b["status"], 9), b["name"].lower())
         elif mode == 2:
-            ka = (a["category"].lower() or "zzz", a["name"].lower())
-            kb = (b["category"].lower() or "zzz", b["name"].lower())
+            ka = (a.category or "zzz", a["name"].lower())
+            kb = (b.category or "zzz", b["name"].lower())
         else:
             ka, kb = (a["name"].lower(),), (b["name"].lower(),)
         return -1 if ka < kb else (1 if ka > kb else 0)
 
     def _refilter(self):
         self.filtered.get_filter().changed(Gtk.FilterChange.DIFFERENT)
+        self._update_buttons()
         self._update_empty()
         GLib.idle_add(self._set_narrow, self.narrow)
 
@@ -1908,7 +2070,7 @@ class Window(Adw.ApplicationWindow):
                        hexpand=True, halign=Gtk.Align.FILL,
                        valign=Gtk.Align.CENTER)
         text.append(self._text(app["name"], css="kiwi-card-title"))
-        text.append(self._text(app["category"] or app["comp"], css="kiwi-card-desc"))
+        text.append(self._text(category_label(app["category"]) or app["comp"], css="kiwi-card-desc"))
         head.append(text)
         card.append(head)
 
@@ -2017,8 +2179,8 @@ class Window(Adw.ApplicationWindow):
             key = self.SECTION.get(row.app["status"], "Other")
             prev = self.SECTION.get(before.app["status"], "Other") if before else None
         elif mode == 2:
-            key = row.app["category"] or "Uncategorised"
-            prev = (before.app["category"] or "Uncategorised") if before else None
+            key = category_label(row.app["category"]) or "Uncategorised"
+            prev = (category_label(before.app["category"]) or "Uncategorised") if before else None
         else:
             row.set_header(None)
             return
@@ -2127,6 +2289,9 @@ class Window(Adw.ApplicationWindow):
         # replaced in place. A single wide splice would rebuild every card it
         # covered, and a sort by status moves rows on most refreshes.
         new_set = {line for line, _ in rows}
+        # only a line that is in the store can be further down in it: looking
+        # for the others walked the whole list once per new app
+        old_set = {a.line for a in self._all()}
         for k in range(self.store.get_n_items() - 1, -1, -1):   # gone or changed: out first
             if self.store.get_item(k).line not in new_set:
                 self.store.remove(k)
@@ -2138,7 +2303,7 @@ class Window(Adw.ApplicationWindow):
                 i += 1
                 continue
             j = next((k for k in range(i + 1, n)
-                      if self.store.get_item(k).line == line), None)
+                      if self.store.get_item(k).line == line), None) if line in old_set else None
             if j is not None:
                 obj = self.store.get_item(j)
                 self.store.remove(j)
@@ -2163,15 +2328,21 @@ class Window(Adw.ApplicationWindow):
                     b.set_sensitive(True)
                     if b.kiwi_suggested:
                         b.add_css_class("suggested-action")
-        cats = {a["category"] for a in self._all() if a["category"]}
-        updates = sum(1 for a in self._all() if a["status"] == "update-available")
+        cats = {}
+        for a in self._all():
+            if a.category:
+                cats.setdefault(a.category, category_label(a["category"]))
+        updates = len(self._updates())
 
-        self._build_chips(sorted(cats))
+        if not partial and self.category and self.category not in cats:
+            # its last app is gone, and so is its chip: a filter nobody can
+            # see or switch off would hide every app
+            self.category = ""
+            self.toast("The category you had chosen is empty now; showing all apps")
+        self._build_chips(sorted(cats.items()))
 
         n = self.store.get_n_items()
         inst = sum(1 for a in self._all() if a.is_installed)
-        self.btn_updateall.set_visible(updates > 0)
-        self.hero_btn.set_visible(updates > 0)
         if updates:
             self.hero.remove_css_class("plain")
             self.hero_icon.set_from_icon_name(ui_icon("software-update-available-symbolic", "software-update-available", "system-software-update"))
@@ -2203,9 +2374,9 @@ class Window(Adw.ApplicationWindow):
         self._chips = []
         counts = {}
         for a in self._all():
-            counts[a["category"]] = counts.get(a["category"], 0) + 1
+            counts[a.category] = counts.get(a.category, 0) + 1
         first = None
-        for label, value in [("All", "")] + [(c, c) for c in cats]:
+        for value, label in [("", "All")] + cats:
             n = len(self._all()) if value == "" else counts.get(value, 0)
             btn = Gtk.ToggleButton(label="%s  %d" % (label, n))
             btn.add_css_class("kiwi-chip")
@@ -2254,8 +2425,9 @@ class Window(Adw.ApplicationWindow):
         # The same commits go to kiwi with --expect, and root refuses to run
         # anything else (scan finding 1): the question "install this with
         # root access?" is then about one release, not about a name.
+        self._asking -= set(names)
         shown = shown or {}
-        expect = expect_args(shown)
+        expect = expect_args({**also_expected(shown), **shown})
         parts, unknown = [], []
         for name, url, origin, known, reason in apps:
             t = "<b>%s</b>\n%s\n<small>from %s%s</small>" % (
@@ -2363,6 +2535,10 @@ class Window(Adw.ApplicationWindow):
             root_apps = [a for a in self._all()
                          if a["name"] in wanted and a.needs_root]
             if root_apps:
+                # its answer takes a moment: a second click must not ask twice
+                if set(names) & self._asking:
+                    return
+                self._asking |= set(names)
                 self._confirm_root(verb, names, root_apps)
                 return
         self._mark_queued(names)     # _next_job relabels them "Running…" if they start now
@@ -2561,7 +2737,8 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def toast(self, text):
-        self.toasts.add_toast(Adw.Toast.new(text))
+        # a toast's title is markup: a bare & in an error left it empty
+        self.toasts.add_toast(Adw.Toast(title=esc(text)))
 
 
 class Application(Adw.Application):
@@ -2583,8 +2760,8 @@ class Application(Adw.Application):
             if not kiwi:
                 dlg = Adw.AlertDialog(
                     heading="kiwi not found",
-                    body="Install it first:\ncurl -fsSL https://raw.githubusercontent.com/"
-                         "derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash")
+                    body="Install it first:\ncurl -fsSL https://raw.githubusercontent.com/%s"
+                         "/kiwi-updater/main/get-kiwi.sh | bash" % ORG)
                 dlg.add_response("close", "Close")
                 tmp = Adw.ApplicationWindow(application=self)
                 dlg.connect("response", lambda *_: self.quit())

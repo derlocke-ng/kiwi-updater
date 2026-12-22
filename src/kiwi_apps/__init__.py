@@ -10,11 +10,12 @@ from pathlib import Path
 
 from .kit import AppInfo
 
-__version__ = "3.2.2"
+__version__ = "3.3.0"
 APP = "kiwi-updater"  # the folder names: ~/.config/kiwi-updater, ~/.local/share/kiwi-updater
 APP_ID = "eu.kiwinetwork.KiwiUpdater"
 NAME = "Kiwi Apps"
-HOMEPAGE = "https://github.com/derlocke-ng/kiwi-updater"
+ORG = "derlocke-ng"      # where kiwi lives on GitHub; tools/set-org.sh changes it everywhere
+HOMEPAGE = "https://github.com/%s/kiwi-updater" % ORG
 
 # install.sh puts data/ next to the package (the stock icon alone); in a
 # checkout it is data/icons, two levels up.

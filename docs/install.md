@@ -178,6 +178,34 @@ Then run the script of that release. It takes the same options as above:
 bash get-kiwi.sh
 ```
 
+## From a copy, without a network
+
+A system image can carry kiwi and set it up at the first start, without a
+network. The copy is a git clone of kiwi-updater with the signed release tag
+in it, for example:
+
+```bash
+git clone --depth 1 --branch v3.3.0 https://github.com/derlocke-ng/kiwi-updater.git /usr/share/kiwi-updater
+```
+
+Root has to own the folder and every folder above it, and nobody else may be
+able to write there. Then, as root, for the root part:
+
+```bash
+bash /usr/share/kiwi-updater/install.sh install --with-system=timer --from-copy
+```
+
+`--with-system=auto` and `--with-system=manual` work the same way. And as the
+user, for the user part:
+
+```bash
+bash /usr/share/kiwi-updater/install.sh install --from-copy
+```
+
+The root part checks the release's signature against kiwi's key, as it does
+for a release from the network, and refuses a copy that fails. Later updates
+come from kiwi's own address on GitHub.
+
 ## Packages per distribution
 
 kiwi needs bash, git, GNU coreutils, util-linux (for `flock`), findutils and

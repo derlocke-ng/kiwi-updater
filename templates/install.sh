@@ -33,26 +33,41 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 APP=my-tool   # keep in sync with NAME in kiwi.manifest
 
+# Copy next to the target, then rename: a full disk or a kill in between
+# leaves the old file or folder as it was, never half of the new one.
+put() { # mode source target
+    mkdir -p "$(dirname "$3")"
+    install -m "$1" "$2" "$3.new" && mv -fT "$3.new" "$3"
+}
+put_dir() { # source target
+    [[ -e $2 || ! -d $2.old ]] || mv -T "$2.old" "$2"      # stopped between the two renames below
+    mkdir -p "$(dirname "$2")"; rm -rf "$2.new"
+    cp -r "$1" "$2.new"
+    rm -rf "$2.old"; [[ ! -e $2 ]] || mv -T "$2" "$2.old"
+    mv -T "$2.new" "$2"; rm -rf "$2.old"
+}
+
 do_install() {
     # --- CLI tool example -------------------------------------------------
-    install -Dm755 "$SRC/bin/$APP" "$KIWI_PREFIX/bin/$APP"
+    put 755 "$SRC/bin/$APP" "$KIWI_PREFIX/bin/$APP"
+    # put_dir "$SRC/lib" "$KIWI_PREFIX/lib/$APP"      # a whole folder
 
     # --- GTK GUI example (uncomment) ---------------------------------------
     # kiwi exports KIWI_GUI=0 where the GUI cannot run — skip GUI parts then:
     # if [[ "${KIWI_GUI:-1}" == 1 ]]; then
-    #     install -Dm755 "$SRC/gui/$APP-gui" "$KIWI_PREFIX/bin/$APP-gui"
-    #     install -Dm644 "$SRC/data/$APP.desktop" "$KIWI_PREFIX/share/applications/$APP.desktop"
+    #     put 755 "$SRC/gui/$APP-gui" "$KIWI_PREFIX/bin/$APP-gui"
+    #     put 644 "$SRC/data/$APP.desktop" "$KIWI_PREFIX/share/applications/$APP.desktop"
     # fi
 
     # --- GNOME extension example (SCOPE=user, TYPE=gnome-extension) --------
     # UUID="my-ext@kiwi-network"
     # EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$UUID"
-    # mkdir -p "$EXT_DIR" && cp -r "$SRC/src/." "$EXT_DIR/"
+    # put_dir "$SRC/src" "$EXT_DIR"
     # gnome-extensions enable "$UUID" || true   # takes effect after re-login
 
     # --- system config / services example (SCOPE=system) --------------------
-    # install -Dm600 "$SRC/conf/wg0.conf" /etc/wireguard/wg0.conf
-    # install -Dm644 "$SRC/systemd/$APP.service" /etc/systemd/system/$APP.service
+    # put 600 "$SRC/conf/wg0.conf" /etc/wireguard/wg0.conf
+    # put 644 "$SRC/systemd/$APP.service" /etc/systemd/system/$APP.service
     # systemctl daemon-reload && systemctl enable --now "$APP.service"
     :
 }

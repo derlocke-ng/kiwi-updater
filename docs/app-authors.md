@@ -75,6 +75,18 @@ Rules of thumb:
   settings and data alone.
 - **Fail loudly.** A non-zero exit means "not installed": kiwi keeps the
   previous version recorded and tries again next time.
+- **A failed update.** Your script may have replaced some files and not
+  others when it fails. kiwi then runs the `update` of the release that was
+  installed, from that release's own checkout, to put its files back. If that
+  fails too, the app is marked "repair required" in `kiwi list` (as partly
+  installed) and `kiwi doctor`, and the next `kiwi update` runs the installer
+  again.
+- **Replace files in one step.** Better than being repaired is not breaking:
+  write the new file or folder next to the old one, then rename it into
+  place. The template's `put` and `put_dir` do that. If a failed run of your
+  script leaves the installed version complete and working, services
+  included, say `INSTALLER_STAGED=yes` in `kiwi.manifest`, and kiwi does not
+  run the old installer again.
 - **Root.** For the system scope your script already runs as root; don't call
   `sudo`.
 - **Missing packages.** `kiwi pkg-hint <need>` prints the install command
@@ -155,6 +167,33 @@ only to tags signed by the key it pinned. Two commands, explained in
 kiwi-release setup --key ~/.ssh/my-tool-release    # once
 kiwi-release tag --push                            # per release
 ```
+
+## Moving your app to another address
+
+A repository can move, for example to an organisation, and take another name.
+Installations follow by themselves when three things are true:
+
+1. the last release at the old address is signed, so that kiwi has your key
+   pinned;
+2. the first release at the new address is signed with the same key, and its
+   version is not lower;
+3. the catalog's entry names the old address:
+
+   ```
+   https://github.com/new-home/my-tool.git was=https://github.com/you/tool.git
+   ```
+
+With the next update, kiwi clones the new repository, checks the release
+against the pinned key and runs its `install.sh update`. The user's settings
+stay where they are. If your app has a new name, that script finds the files
+of the old name in place: move the settings and remove the rest. If it fails,
+the old release stays installed.
+
+An app whose releases were never signed is not followed by the background
+updates; `kiwi update <app>` does it when the user asks. A version the user
+pinned stays at the old address.
+
+Leave the old repository readable (GitHub's archive mode is fine).
 
 ## Check your app
 

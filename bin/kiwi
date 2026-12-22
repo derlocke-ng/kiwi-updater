@@ -10,7 +10,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.2.2
+KIWI_VERSION=3.3.0
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -38,7 +38,9 @@ ROOT_KIWI="/usr/local/bin/kiwi"
 # shellcheck disable=SC2034  # only the user side asks root's program
 ROOT_SYS="/usr/local/libexec/kiwi-system"      # root's program itself, since 3.0
 # the catalog install.sh registers for both scopes; keep the two in step
-DEFAULT_CATALOG="https://github.com/derlocke-ng/kiwi-catalog.git"
+KIWI_ORG="derlocke-ng"      # where kiwi lives on GitHub; tools/set-org.sh changes it everywhere
+DEFAULT_CATALOG="https://github.com/$KIWI_ORG/kiwi-catalog.git"
+GET_KIWI="https://raw.githubusercontent.com/$KIWI_ORG/kiwi-updater/main/get-kiwi.sh"
 
 # NEVER runs this copy as root. Running ~/.local/bin/kiwi as root would hand every
 # process running as you a path to root on the next privileged call, which is
@@ -58,7 +60,7 @@ as_root_kiwi() { # args...
     if [[ ! -f "$repo/install.sh" ]]; then
         die "system apps need a root-owned copy of kiwi and the kiwi-updater
 checkout is missing. Set it up with:
-  curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
+  curl -fsSL $GET_KIWI | bash -s -- --with-system"
     fi
     info "This needs the system scope: a root-owned copy of kiwi (root must never" >&2
     info "execute a file you can write) and the helper that lets your updates reach" >&2
@@ -114,7 +116,7 @@ ver_lt() { # a b -> is version a older than b
 root_skew_advice() { # root_version
     if ver_lt "$1" 1.3.0; then
         printf '%s\n' "  a copy from 1.2.1 or older cannot update itself. Re-run the bootstrap once:" \
-            "    curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
+            "    curl -fsSL $GET_KIWI | bash -s -- --with-system"
     elif [[ $(system_mode) == manual ]]; then
         printf '%s\n' "  manual mode, so nothing updates it unasked. To do it (asks for your password):" \
             "    kiwi update --system kiwi-updater"
@@ -501,7 +503,8 @@ sync_catalogs() {
             [[ -n $new ]] || { warn "catalog sync failed, using cached copy: $url"; CATALOGS_STALE+=("$url"); continue; }
             catalog_trusted "$dir" "$url" "$cur" "$new" || { CATALOGS_STALE+=("$url"); continue; }
             git -C "$dir" reset --hard --quiet "$new" 2>/dev/null || {
-                warn "catalog sync failed, using cached copy: $url"; CATALOGS_STALE+=("$url"); }
+                warn "catalog sync failed, using cached copy: $url"; CATALOGS_STALE+=("$url"); continue; }
+            catalog_follow "$dir" "$url"
         else
             mkdir -p "$cdir"
             git_net clone --quiet -- "$url" "$dir" 2>/dev/null || {
@@ -509,10 +512,202 @@ sync_catalogs() {
             new="$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)"
             # nothing cached to fall back to: a refused first clone is no catalog
             if ! catalog_trusted "$dir" "$url" "" "$new"; then
-                rm -rf "${dir:?}"; CATALOGS_MISSING+=("$url")
+                rm -rf "${dir:?}"; CATALOGS_MISSING+=("$url"); continue
             fi
+            catalog_follow "$dir" "$url"
         fi
     done < <(valid_catalog_urls)
+    MV_LOADED=0
+    adopt_renames
+}
+
+# ---------------------------------------------------------------------------
+# Moves: a catalog or an app that goes on at another address.
+#
+# kiwi never swaps the source of something installed because a list says so.
+# It follows a move when the same key that signed the old releases signed the
+# new one: then the same people say it, at both ends.
+#   - a catalog names its new address in its own signed manifest
+#     (catalog.manifest: MOVED_TO=<url>). The new repository's newest commit
+#     has to be signed by the key pinned for the old one;
+#   - an app's old address is an option of its catalog entry:
+#         https://new.example/org/app.git was=https://old.example/me/app.git
+#     (more than one: was=<url>,<url>). The new release has to be signed by the
+#     key pinned for the installed app (move_one).
+# The new repository is a fresh clone, never a fetch into the old one: it may
+# use another object format (SHA-256), and its history need not be the same.
+# ---------------------------------------------------------------------------
+catalog_follow() { # dir url: this catalog as just synced; go where it says it went
+    local dir="$1" url="$2" to f name nname tmp l
+    (( DRY_RUN )) && return 0
+    to="$(catalog_meta "$dir" MOVED_TO "")"
+    [[ -n $to && "$(norm_url "$to")" != "$(norm_url "$url")" ]] || return 0
+    entry_ok "$to" "" || { warn "catalog $(dir_name "$url") says it moved to an address kiwi cannot use: '$to'"; return 0; }
+    name="$(dir_name "$url")"; nname="$(dir_name "$to")"; f="$(catalog_pin "$url")"
+    if [[ ! -s $f || ! -e $f.signed ]] || ! command -v ssh-keygen >/dev/null 2>&1; then
+        warn "catalog $name says it moved to $to, but its commits are not checked against a key here, so kiwi does not follow."
+        warn "  To change by hand: kiwi catalog remove $url ; kiwi catalog add $to"
+        return 0
+    fi
+    tmp="$(mktemp -d "$(catalogs_dir)/.moving.XXXXXX")" || return 0
+    if ! git_net clone --quiet -- "$to" "$tmp/c" 2>/dev/null; then
+        rm -rf "$tmp"; return 0          # not there yet, or offline: the old one goes on
+    fi
+    if [[ ! -s $tmp/c/apps.list ]] ||
+       ! git -C "$tmp/c" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$f" verify-commit HEAD >/dev/null 2>&1; then
+        warn "catalog $name says it moved to $to, but what is there is not signed by the same key — staying with $url"
+        rm -rf "$tmp"; return 0
+    fi
+    [[ $SIDE -eq 0 ]] && chmod -R a+rX "$tmp/c" 2>/dev/null
+    if [[ $nname != "$name" ]]; then
+        cp -f "$f" "$(catalog_pin "$to")" && : > "$(catalog_pin "$to").signed"
+        rm -rf "$(catalogs_dir)/${nname:?}"
+    fi
+    mv -T "$dir" "$tmp/old" && mv -T "$tmp/c" "$(catalogs_dir)/$nname" || {
+        [[ -d $dir ]] || mv -T "$tmp/old" "$dir"; rm -rf "$tmp"; return 0; }
+    rm -rf "$tmp"
+    if [[ $SIDE -eq 0 ]]; then l="$SYS_CATALOGS"; else l="$USER_CATALOGS"; fi
+    list_move "$l" "$url" "$to"
+    info "catalog $name has moved: $url -> $to (signed by the same key)" >&2
+}
+
+list_move() { # file old_url new_url: the entry keeps its options and its place
+    [[ -f $1 ]] && list_has "$1" "$2" || return 0
+    if list_has "$1" "$3"; then list_drop "$1" "$2"; return; fi
+    local want u rest line tmp; want="$(norm_url "$2")"
+    tmp="$(mktemp "$1.XXXXXX")" || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        read -r u rest <<<"$line" || true
+        if [[ -n ${u:-} && $u != \#* && "$(norm_url "$u")" == "$want" ]]; then line="$3${rest:+ $rest}"; fi
+        printf '%s\n' "$line"
+    done < "$1" > "$tmp"
+    chmod --reference="$1" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$1"
+}
+
+# old address -> new one, from the catalogs' was= options
+declare -A MV=(); MV_LOADED=0
+moves_load() {
+    (( MV_LOADED )) && return 0
+    MV=(); MV_LOADED=1
+    local c url opts o olds
+    for c in "$(catalogs_dir)"/*/apps.list; do
+        [[ -f $c ]] && list_trusted "$c" || continue
+        while read -r url opts; do
+            entry_ok "$url" "" || continue
+            olds="$(entry_opt "$opts" was "")"
+            while [[ -n $olds ]]; do
+                o="${olds%%,*}"; olds="${olds#"$o"}"; olds="${olds#,}"
+                valid_url "$o" && [[ -z ${MV[$(norm_url "$o")]:-} ]] && MV[$(norm_url "$o")]="$url"
+            done
+        done < <(grep -E '^[^#]*[[:space:]]was=' "$c" 2>/dev/null || true)
+    done
+    return 0
+}
+moved_from() { # new url -> its old addresses, one per line
+    moves_load
+    local o; for o in ${MV[@]+"${!MV[@]}"}; do
+        [[ "$(norm_url "${MV[$o]}")" == "$(norm_url "$1")" ]] && printf '%s\n' "$o"
+    done
+    return 0
+}
+has_moved() { # scope url -> is what is installed under this name from an old address of this app?
+    is_installed "$1" "$2" || return 1
+    local have; have="$(norm_url "$(repo_origin "$(scope_dir "$1" "$2")")")"
+    [[ -n $have && $have != "$(norm_url "$2")" ]] || return 1
+    grep -qxF -- "$have" < <(moved_from "$2")
+}
+
+# An app that goes on under another name (a repository's name is its folder
+# here, its pin and what people type): its folder and its pin take the new
+# name, so that everything below sees one app. What is installed does not
+# change; move_one does that, with the next update. Also the place where a
+# move that was killed halfway is put right.
+adopt_renames() {
+    (( DRY_RUN || LOCK_HELD )) && return 0
+    local base sc=user sd d n to nn work=0
+    base="$(meta_dir)"; [[ $SIDE -eq 0 ]] && sc=system; sd="$(signers_dir "$sc")"
+    moves_load
+    for d in "$base"/.moved-*/; do [[ -d $d ]] && work=1; done
+    for d in "$base"/*/; do
+        [[ -f ${d}.kiwi-installed ]] || continue
+        n="$(basename "$d")"; to="${MV[$(norm_url "$(clone_origin "${d%/}")")]:-}"
+        [[ -n $to && "$(dir_name "$to")" != "$n" ]] && work=1
+    done
+    (( work )) || return 0
+    local lf; if [[ $SIDE -eq 0 ]]; then lf="$SYS_DATA_DIR/lock"; else lf="$USER_DATA_DIR/lock"; fi
+    (
+        exec 8<>"$lf" && flock -n 8 || exit 0          # an install is running: next time
+        for d in "$base"/.moved-*/; do
+            [[ -d $d ]] || continue
+            d="${d%/}"; n="${d##*/.moved-}"
+            if [[ -f $base/$n/.kiwi-installed ]]; then rm -rf "$d"
+            else rm -rf "${base:?}/$n"; mv -T "$d" "$base/$n"; fi
+        done
+        for d in "$base"/*/; do
+            d="${d%/}"; n="${d##*/}"
+            [[ -f $d/.kiwi-installed ]] || continue
+            to="${MV[$(norm_url "$(clone_origin "$d")")]:-}"; [[ -n $to ]] || continue
+            nn="$(dir_name "$to")"
+            [[ $nn != "$n" && ! -f $base/$nn/.kiwi-installed ]] || continue
+            rm -rf "${base:?}/$nn"                         # at most a clone made for browsing
+            [[ ! -s $sd/$n || -s $sd/$nn ]] || cp -p "$sd/$n" "$sd/$nn"
+            mv -T "$d" "$base/$nn" && info "$n goes on as $nn; the next update installs it" >&2
+        done
+    )
+    [[ $SIDE -eq 0 ]] && { write_state || true; }
+    return 0
+}
+
+# The update of an app that is installed from an old address: the newest
+# release at the new one, verified with the key pinned for the app.
+move_one() { # scope url opts
+    local scope="$1" url="$2" opts="$3" name dir old before cur sha="" tref="" t work bak staged base
+    dir="$(scope_dir "$scope" "$url")"; base="$(repos_dir "$scope")"; name="$(dir_name "$url")"
+    old="$(repo_origin "$dir")"; before="$(marker_sha "$dir")"
+    if [[ ! -s "$(signers_dir "$scope")/$name" ]] && { (( ALL_MODE )) || signed_only "$scope"; }; then
+        warn "$name has moved to $url. Its releases were not signed, so kiwi cannot tell"
+        warn "  that this is the same project, and does not follow by itself. If you know it is: kiwi update $name"
+        tally "$url" held; return 0
+    fi
+    t="$(remote_target "$url" "$opts" || true)"
+    [[ -n $t ]] && IFS=$'\t' read -r sha tref <<<"$t"
+    if [[ -z $sha ]]; then
+        warn "$name has moved to $url, which does not answer"
+        tally "$url" unchecked
+        (( ALL_MODE )) && return 0
+        return 1
+    fi
+    cur="$(installed_manifest_get "$dir" VERSION 0)"
+    if [[ ! $tref =~ ^v?[0-9]+(\.[0-9]+){0,3}$ ]] || ver_lt "${tref#v}" "$cur"; then
+        log "$name: $url has no release newer than the installed $cur yet"
+        tally "$url" current; return 0
+    fi
+    work="$base/.moving-$name"; bak="$base/.moved-$name"
+    rm -rf "$work"
+    git_net clone --quiet -- "$url" "$work" || { warn "clone failed: $url"; rm -rf "$work"; tally "$url" failed; return 1; }
+    if ! release_trusted "$scope" "$work" "$url" "$tref" "$sha" "$opts" ||
+       ! checkout_target "$work" "$sha" "$tref" || not_as_shown "$scope" "$url" "$sha"; then
+        rm -rf "$work"; tally "$url" failed; return 1
+    fi
+    [[ $scope == system ]] && chmod -R a+rX "$work" 2>/dev/null
+    staged="$(manifest_get "$work" INSTALLER_STAGED no)"
+    RUN_GUI="$(effective_gui "$dir")"
+    rm -rf "$bak"
+    mv -T "$dir" "$bak" && mv -T "$work" "$dir" || {
+        [[ -d $dir ]] || mv -T "$bak" "$dir"; rm -rf "$work"; RUN_GUI=""; tally "$url" failed; return 1; }
+    if run_installer "$scope" "$dir" update && record_installed "$dir" "$name" "" "$sha"; then
+        rm -rf "$bak"; RUN_GUI=""
+        list_move "$(list_file "$scope")" "$old" "$url"
+        info "${c_grn}$name updated${c_off} to $(manifest_get "$dir" VERSION "?"), from its new address $url"
+        UPDATED+=("$name $(manifest_get "$dir" VERSION "?")"); tally "$url" updated
+        return 0
+    fi
+    warn "$name: the update from its new address failed — going back to the installed release"
+    rm -rf "$dir"; mv -T "$bak" "$dir"
+    after_failed_update "$scope" "$dir" "$name" "$before" "$staged"; RUN_GUI=""
+    tally "$url" failed
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -537,7 +732,17 @@ meta_dir() { [[ $SIDE -eq 0 ]] && echo "$SYS_REPOS" || echo "$USER_REPOS"; }
 # middle, a catalog entry without options read back as opts=<the catalog's
 # path> and source="" — so from 1.7.1 every catalog app carried its catalog's
 # file name as its "options", and anything keyed on the source saw nothing.
+entry_out() { # source url opts: one entry, under the address the app has now
+    local to="${MV[$(norm_url "$2")]:-}"
+    # a version or branch somebody chose is one of the old repository
+    if [[ -n $to && " ${3:-} " != *" ref="* && " ${3:-} " != *" branch="* ]]; then
+        printf '%s\t%s\t%s\n' "$1" "$to" "${3:-}"
+    else
+        printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}"
+    fi
+}
 app_entries_raw() {
+    moves_load
     local f url opts c lists=("$USER_LIST" "$SYS_LIST")
     # as root there is no user scope: never resolve an app name from a list the
     # calling user could write
@@ -554,7 +759,7 @@ app_entries_raw() {
             # a catalog — app_scopes lets a local scope= filter overrule the
             # manifest, and a catalog must not get that power
             opts="${opts:-} local=1"
-            printf '%s\t%s\t%s\n' "$f" "$url" "${opts:-}"
+            entry_out "$f" "$url" "${opts:-}"
         done < <(grep -Ev '^[[:space:]]*(#|$)' "$f" 2>/dev/null || true)
     done
     for c in "$(catalogs_dir)"/*/; do
@@ -567,7 +772,7 @@ app_entries_raw() {
             # runs to an old, vulnerable release or to any branch on the next
             # passwordless update (FIXPLAN-2.4 M1). Root's own list still pins.
             [[ $SIDE -eq 0 ]] && opts="$(strip_ref_opts "${opts:-}")"
-            printf '%s\t%s\t%s\n' "${c}apps.list" "$url" "${opts:-}"
+            entry_out "${c}apps.list" "$url" "${opts:-}"
         done < <(grep -Ev '^[[:space:]]*(#|$)' "${c}apps.list" 2>/dev/null || true)
     done
     # Last: what is installed, whether or not a list still names it (N07).
@@ -580,13 +785,13 @@ app_entries_raw() {
     if [[ $SIDE -ne 0 ]]; then
         sys_state_load
         for n in ${SS_COMMIT[@]+"${!SS_COMMIT[@]}"}; do
-            [[ -n ${SS_URL[$n]:-} ]] && printf '%s\t%s\t%s\n' installed "${SS_URL[$n]}" "orphan=1"
+            [[ -n ${SS_URL[$n]:-} ]] && entry_out installed "${SS_URL[$n]}" "orphan=1"
         done
     fi
     for d in "$(meta_dir)"/*/; do
         [[ -f ${d}.kiwi-installed ]] || continue
         u="$(clone_origin "${d%/}")"
-        [[ -n $u ]] && printf '%s\t%s\t%s\n' installed "$u" "orphan=1"
+        [[ -n $u ]] && entry_out installed "$u" "orphan=1"
     done
 }
 # a clone's origin URL, read from its config without starting git: this runs
@@ -656,6 +861,7 @@ app_entries() {
 # the SAME repo and wrong when they name different ones: one app then shadows
 # the other and `kiwi install <name>` is ambiguous. Say so once, out loud.
 check_lists() {
+    moves_load
     local -A first_url=() reported=()
     local url opts d u src
     while IFS=$'\t' read -r src url opts; do
@@ -680,7 +886,7 @@ check_lists() {
         d="$(dir_name "$url")"; u="$(norm_url "$url")"
         if [[ -z ${first_url[$d]:-} ]]; then
             first_url[$d]="$u"
-        elif [[ ${first_url[$d]} != "$u" && -z ${reported[$d]:-} ]]; then
+        elif [[ ${first_url[$d]} != "$u" && -z ${reported[$d]:-} && "$(norm_url "${MV[${first_url[$d]}]:-}")" != "$u" ]]; then
             reported[$d]=1
             warn "two different repos are both called '$d':"
             warn "    using  ${first_url[$d]}"
@@ -700,11 +906,10 @@ repo_origin() { # dir -> origin url, empty if there is none
     # root's clone: from the state file root writes; the by-hand reading below
     # is only for a root part from before 3.0, which writes none
     if u="$(sys_state_name "$1")"; then printf '%s\n' "${SS_URL[$u]:-}"; return; fi
-    u="$(git -C "$1" remote get-url origin 2>/dev/null)" && [[ -n $u ]] && { echo "$u"; return; }
-    # git refuses a repo owned by another user ("dubious ownership"); the
-    # config file itself is world-readable
-    sed -n '/^\[remote "origin"\]/,/^\[/s/^[[:space:]]*url[[:space:]]*=[[:space:]]*//p' \
-        "$1/.git/config" 2>/dev/null | head -1
+    # As it was recorded. `git remote get-url` answers with the address after the
+    # user's insteadOf rules, which matched no list entry; and git refuses a
+    # repo owned by another user, whose config file is world-readable.
+    clone_origin "$1"
 }
 
 origin_differs() { # dir url
@@ -1276,10 +1481,10 @@ tree_moved() { # repo_dir -> is this installed app's checkout NOT on its recorde
 # app is marked: `kiwi list` and `kiwi doctor` say so, and the next update runs
 # its installer whatever release is current. An app whose installer changes
 # nothing when it fails says so (INSTALLER_STAGED=yes) and is left alone.
-after_failed_update() { # scope dir name recorded_sha
+after_failed_update() { # scope dir name recorded_sha [INSTALLER_STAGED of the release that failed]
     local scope="$1" dir="$2" name="$3" before="$4" staged
     [[ -n $before ]] || return 0
-    staged="$(manifest_get "$dir" INSTALLER_STAGED no)"
+    staged="${5:-$(manifest_get "$dir" INSTALLER_STAGED no)}"
     back_to_recorded "$dir" "$before"
     [[ "$(local_head "$dir")" == "$before" ]] || { mark_repair "$dir" "$name"; return 0; }
     [[ $staged == yes ]] && return 0
@@ -1528,6 +1733,12 @@ resolve() { # name -> "url<TAB>opts"
             printf '%s\t%s\n' "$url" "${opts:-}"; return 0
         fi
     done < <(app_entries)
+    # the name it had before it moved
+    local o; moves_load
+    for o in ${MV[@]+"${!MV[@]}"}; do
+        [[ "$(dir_name "$o")" == "$1" && "$(dir_name "${MV[$o]}")" != "$1" ]] || continue
+        resolve "$(dir_name "${MV[$o]}")"; return
+    done
     return 1
 }
 
@@ -1555,8 +1766,13 @@ root_url_for() { # dirname -> the url root would resolve it to
 }
 
 root_knows() { # url
-    [[ "$(root_url_for "$(dir_name "$1")" || true)" == "$(norm_url "$1")" ]] &&
-        root_usable "$1"     # root skips a path it does not own (H1)
+    root_usable "$1" || return 1     # root skips a path it does not own (H1)
+    [[ "$(root_url_for "$(dir_name "$1")" || true)" == "$(norm_url "$1")" ]] && return 0
+    local o     # or root still lists it at its old address, and follows when it syncs
+    while read -r o; do
+        [[ -n $o && "$(root_url_for "$(dir_name "$o")" || true)" == "$o" ]] && return 0
+    done < <(moved_from "$1")
+    return 1
 }
 
 # root_knows, or will once the system scope is set up: on a machine without
@@ -2051,6 +2267,7 @@ sync_repo() { # scope url opts -> clones + checks out the target ref, echoes rep
 install_one() { # scope url opts
     local scope="$1" url="$2" opts="${3:-}"
     local action="install" before=""
+    if has_moved "$scope" "$url"; then move_one "$scope" "$url" "$opts"; return; fi
     if is_installed "$scope" "$url"; then
         action="update"
         before="$(marker_sha "$(scope_dir "$scope" "$url")")"
@@ -2443,6 +2660,7 @@ update_one() { # scope url opts   (appends to global UPDATED array)
         return 0
     fi
     local dir; dir="$(scope_dir "$scope" "$url")"
+    if has_moved "$scope" "$url"; then move_one "$scope" "$url" "$opts"; return; fi
     # Against the MARKER, not the working tree. If a run was killed between the
     # checkout and the installer — the unit has TimeoutStartSec=900 — the tree
     # already sat on the target, so the next run saw HEAD == target and never
@@ -3982,7 +4200,9 @@ $(root_skew_advice "$have")"
             is_installed "$sc" "$url" || continue
             dir="$(scope_dir "$sc" "$url")"
             have="$(repo_origin "$dir")"
-            if [[ -n $have ]] && [[ "$(norm_url "$have")" != "$(norm_url "$url")" ]]; then
+            if has_moved "$sc" "$url"; then
+                _note "$(dir_name "$url") ($sc) has moved to $url; the next update takes it from there"
+            elif [[ -n $have ]] && [[ "$(norm_url "$have")" != "$(norm_url "$url")" ]]; then
                 _bad "$(dir_name "$url") ($sc) was installed from $have but the list says $url.
   Updates refuse to switch source silently. Remove it first: kiwi uninstall $(dir_name "$url")"
             elif [[ -z "$(marker_sha "$dir")" ]]; then
@@ -4402,7 +4622,7 @@ if (( KIWI_SYSTEM )); then
         version)  echo "kiwi-system $KIWI_VERSION (protocol $KIWI_PROTOCOL)"; exit 0 ;;
     esac
     [[ $EUID -eq 0 ]] || die "this is root's part of kiwi. Install kiwi for yourself:
-  curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash"
+  curl -fsSL $GET_KIWI | bash"
     case "$CMD" in
         install|update|uninstall|add|catalog|sync|pin|unpin|trust|config|list|doctor|state) ;;
         ""|help) printf '%s\n' "kiwi-system $KIWI_VERSION — root's part of kiwi: the system scope." \

@@ -33,6 +33,17 @@ if tag="$(git describe --exact-match --tags HEAD 2>/dev/null)"; then
     [[ ${tag#v} == "$bin" ]] || say_bad "tag $tag does not match version $bin"
 fi
 
+# One home on GitHub, said the same everywhere (tools/set-org.sh): a script that
+# still names the old one would fetch kiwi from there.
+org="$(sed -n 's/^KIWI_ORG="\([^"]*\)".*/\1/p' bin/kiwi)"
+for f in install.sh get-kiwi.sh; do
+    [[ "$(sed -n 's/^KIWI_ORG="\([^"]*\)".*/\1/p' "$f")" == "$org" ]] || say_bad "$f names another KIWI_ORG than bin/kiwi ($org)"
+done
+[[ "$(sed -n 's/^ORG = "\([^"]*\)".*/\1/p' src/kiwi_apps/__init__.py)" == "$org" ]] || say_bad "src/kiwi_apps/__init__.py names another ORG than bin/kiwi ($org)"
+other="$(git grep -hoE '(github\.com|githubusercontent\.com)/[A-Za-z0-9-]+/kiwi-(updater|catalog)\b' -- README.md docs kiwi.manifest data get-kiwi.sh install.sh bin src |
+         grep -v "/$org/" | sort -u || true)"
+[[ -z $other ]] || say_bad "links to another home than $org: $(tr '\n' ' ' <<<"$other")"
+
 # 2. The scripts are executable IN GIT, which is what a clone gets. Something on
 # a development machine reset these files to 0644 between 1.6.1 and 1.7.0, a
 # `git add -A` recorded it, and five releases shipped with `./install.sh` and

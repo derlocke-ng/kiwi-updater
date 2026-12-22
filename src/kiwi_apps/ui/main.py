@@ -47,7 +47,7 @@ from gi.repository import Gtk, Adw, Gio, GLib, GObject, Gdk, GdkPixbuf, Pango  #
 if (Adw.get_major_version(), Adw.get_minor_version()) < (1, 5):
     _no_gui("this system has libadwaita %d.%d" % (Adw.get_major_version(), Adw.get_minor_version()))
 
-from .. import APP_ID, INFO, migrate  # noqa: E402
+from .. import APP_ID, INFO, ORG, migrate  # noqa: E402
 from ..kit import geometry, icon  # noqa: E402
 from ..kit import header as kit_header  # noqa: E402
 from ..kit.prefs import Preferences  # noqa: E402
@@ -2734,8 +2734,8 @@ class Application(Adw.Application):
             if not kiwi:
                 dlg = Adw.AlertDialog(
                     heading="kiwi not found",
-                    body="Install it first:\ncurl -fsSL https://raw.githubusercontent.com/"
-                         "derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash")
+                    body="Install it first:\ncurl -fsSL https://raw.githubusercontent.com/%s"
+                         "/kiwi-updater/main/get-kiwi.sh | bash" % ORG)
                 dlg.add_response("close", "Close")
                 tmp = Adw.ApplicationWindow(application=self)
                 dlg.connect("response", lambda *_: self.quit())

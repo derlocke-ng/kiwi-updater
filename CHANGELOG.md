@@ -3,7 +3,55 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## Unreleased
+## 3.3.0 — unreleased
+
+**An update that fails leaves the old version working.**
+
+- **kiwi's own installer is all or nothing.** It wrote each file straight over
+  the old one and deleted Kiwi Apps before copying the new one; a full disk or
+  a kill in between left half a kiwi. It now prepares everything beside the
+  installed files, checks it, switches by renaming, and starts the new kiwi
+  once. If any step fails, the previous files are back.
+- **An app's failed update puts the app's files back.** kiwi only moved its
+  own checkout back, so an app could be left with files of two releases while
+  kiwi showed the old one. The installed release's installer runs again now.
+  If that fails too, kiwi says REPAIR REQUIRED, in the list and in
+  `kiwi doctor`. Installers that replace files in one step can say so
+  (`INSTALLER_STAGED=yes`); the template shows how.
+- **What you removed stays removed.** Every update of kiwi added the Kiwi
+  catalog again and switched the update timer on again. Both happen with the
+  first installation only.
+- **`kiwi update` accounts for every app** in its last line: up to date,
+  pinned, updated, in no list any more, waiting for root, could not be
+  checked, failed.
+- **`install.sh update` or `uninstall` fails when the root part failed**
+  instead of ending with success. `uninstall --purge` names the apps that stay
+  installed without an updater, with their addresses.
+
+**Moving to another address.**
+
+- An app or a catalog can move, also to a repository with SHA-256 commits and
+  under another name. Installations follow by themselves when the same key
+  signed both ends (`was=` in a catalog's `apps.list`, `MOVED_TO=` in its
+  `catalog.manifest`).
+- `install.sh --from-copy` sets up both parts from a signed copy on the
+  machine, without a network.
+- kiwi compares the address an app was cloned from as it was recorded. With a
+  git `insteadOf` rule, an installed app looked like another repository.
+
+**Kiwi Apps**
+
+- Search finds an app by its title, its command name and written as one word:
+  "Kiwi Fox", "kiwi-fox", "kiwifox"; also by publisher, and without accents.
+- "Update All" updates what the search and filters show, and says so ("Update
+  1 Shown"). It also updated the apps they hid.
+- Preferences shows what kiwi confirmed. A setting that could not be read
+  showed as "Ask first", and one that was not saved could say "Saved".
+- The Catalogs dialog no longer stops the window while kiwi answers, and keeps
+  the last list when reading it fails.
+- Categories that differ only in case or spaces are one.
+
+**Releases**
 
 - **The release workflow takes its keys from the default branch.**
   `templates/release.yml`, which `kiwi-release init` copies into every app,

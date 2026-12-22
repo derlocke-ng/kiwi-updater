@@ -57,6 +57,17 @@ the catalog drops it. `kiwi list` then shows it with
 - To get updates again, list its source: `kiwi add <url>`, or add the
   catalog again. The URL is in the message `kiwi update <app>` prints.
 
+### An update that failed
+
+When an app's update fails, kiwi puts the files of the installed release back
+by running that release's installer again. If that fails as well, kiwi says
+`REPAIR REQUIRED`, `kiwi list` shows the app as partly installed, and
+`kiwi doctor` names it. Fix the cause (a full disk, a missing package), then
+run `kiwi update <app>`.
+
+An update of kiwi itself is prepared next to the installed files and switched
+in one step. If the new kiwi does not start, the old one stays.
+
 ## All commands
 
 | Command | What it does |
@@ -65,7 +76,7 @@ the catalog drops it. `kiwi list` then shows it with
 | `kiwi search <term>` | Search names, descriptions, components, categories, tags and URLs. |
 | `kiwi info [--installer] <app>` | Details, dependencies, why it needs root; `--installer` prints the script. |
 | `kiwi install <app>… \| --all` | Install. Also re-installs an installed app. |
-| `kiwi update [<app>…]` | Update the named apps, or everything installed. |
+| `kiwi update [<app>…]` | Update the named apps, or everything installed. Its last line counts every app: up to date, pinned, updated, in no list any more, waiting for root, could not be checked, failed. |
 | `kiwi uninstall <app>… [--purge]` | Remove; `--purge` also removes the app's settings and data. |
 | `kiwi check` | Asks every installed app's source. Exit code `0`: all asked, nothing to update. `10`: updates are available. `1`: no update found, but some app could not be checked. The apps it could not check are named. |
 | `kiwi diff <app>` | Commits, files and installer changes an update would bring. Each part is compared with its own target; exits 1 when a comparison could not be made. |
@@ -196,6 +207,10 @@ your timer updates the user part of an app after it. See
 [Install](install.md).
 
 Check it with `systemctl --user status kiwi-updater.timer` or `kiwi doctor`.
+
+Switch it off with `systemctl --user disable --now kiwi-updater.timer`. It
+stays off when kiwi is updated. The same holds for the Kiwi catalog: once you
+have removed it, an update does not add it again.
 
 ## Settings
 

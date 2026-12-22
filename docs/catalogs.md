@@ -65,6 +65,7 @@ https://github.com/you/dual-app.git scope=user
 |---|---|
 | `ref=<tag>` | Pin to this tag (or branch name). `kiwi pin` writes this. |
 | `branch=<name>` | Follow a branch instead of release tags. |
+| `was=<url>` | In a catalog: this app used to be at that address (several: separate them with commas). See [Moving your app](app-authors.md#moving-your-app-to-another-address). |
 | `scope=user` / `scope=system` | Install only that part of an app on this machine. This is a filter: the app's manifest still decides which parts exist. |
 
 Only `https://` URLs and local paths are accepted; `http://` is refused. The
@@ -100,6 +101,12 @@ DESCRIPTION=The Kiwi Network app catalog — open source, no accounts, no lock-i
 ```
 
 kiwi shows `NAME` and `DESCRIPTION` in `kiwi catalog list` and in Kiwi Apps.
+
+A signed catalog can move to another address: add `MOVED_TO=<new url>` to the
+`catalog.manifest` at the old address, in a signed commit. kiwi follows if the
+newest commit at the new address is signed by the same key, and changes the
+address in your list of catalogs. Otherwise it stays where it is and says so.
+Root's list is changed by root's part of kiwi, by the same rule.
 
 ## Running your own catalog
 

@@ -112,6 +112,18 @@ and
 Distribution support is planned in
 [PORTPLAN.md](https://github.com/derlocke-ng/kiwi-updater/blob/main/PORTPLAN.md).
 
+## Kiwi's address on GitHub
+
+`KIWI_ORG` in `bin/kiwi`, `install.sh` and `get-kiwi.sh`, and `ORG` in
+`src/kiwi_apps/__init__.py`, say which GitHub account kiwi lives in. Change
+them, and the links in the documentation, with:
+
+```bash
+tools/set-org.sh <organisation>
+```
+
+`tests/check-version.sh` fails while they disagree.
+
 ## Releasing kiwi-updater
 
 1. CI is green.

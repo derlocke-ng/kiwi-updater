@@ -30,7 +30,8 @@ set -euo pipefail
 # The same line as .github/allowed_signers and install.sh's — tests/check-version.sh
 # keeps the three equal.
 KIWI_SIGNER='derlocke-ng namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOgQc/J6GUopStnNbqhY0QM/k5krVteKyWj4e6qyZX+r'
-CANONICAL_REPO="https://github.com/derlocke-ng/kiwi-updater.git"
+KIWI_ORG="derlocke-ng"      # where kiwi lives on GitHub; tools/set-org.sh changes it everywhere
+CANONICAL_REPO="https://github.com/$KIWI_ORG/kiwi-updater.git"
 
 # A signed tag counts only as the release its own header names (FIXPLAN-2.10
 # V1): git verify-tag checks the tag object, not the name it was fetched under.
@@ -80,7 +81,7 @@ by_version() {
 
 main() {
     local REPO DIR tag
-    REPO="${KIWI_REPO:-https://github.com/derlocke-ng/kiwi-updater.git}"
+    REPO="${KIWI_REPO:-$CANONICAL_REPO}"
     DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kiwi-updater/repos/kiwi-updater"
 
     command -v git >/dev/null 2>&1 || {

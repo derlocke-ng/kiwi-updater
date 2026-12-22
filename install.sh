@@ -47,6 +47,7 @@ FOR_ROOT=0
 #           polkit rule: nothing a user process can trigger.
 # Empty means "keep what the machine has" (auto on a fresh install).
 SYSTEM_MODE=""
+FROM_COPY=0
 for arg in "${@:2}"; do
     case "$arg" in
         --purge)              PURGE=1 ;;
@@ -58,17 +59,21 @@ for arg in "${@:2}"; do
         # kiwi for root as a user (get-kiwi.sh run by root passes it): root's
         # helper, and the same tool anybody gets, in /root/.local
         --for-root)           FOR_ROOT=1 ;;
+        # install from the repository this script lies in, and ask no network
+        # (docs/install.md: "From a copy, without a network")
+        --from-copy)          FROM_COPY=1 ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
 done
 
 # the official catalog, preregistered on every install
-DEFAULT_CATALOG="https://github.com/derlocke-ng/kiwi-catalog.git"
+KIWI_ORG="derlocke-ng"      # where kiwi lives on GitHub; tools/set-org.sh changes it everywhere
+DEFAULT_CATALOG="https://github.com/$KIWI_ORG/kiwi-catalog.git"
 # where root's kiwi comes from and updates itself from (FIXPLAN-2.4 M5) —
 # decided here, never read out of the checkout this script happens to run from.
 # A root-owned /etc/kiwi-updater/self-url can name another source (a fork, or
 # the test suite's fixture); nothing in the environment can.
-CANONICAL_URL="https://github.com/derlocke-ng/kiwi-updater.git"
+CANONICAL_URL="https://github.com/$KIWI_ORG/kiwi-updater.git"
 # kiwi-updater's release key (docs/signing.md). Same line as .github/allowed_signers
 # and get-kiwi.sh's; tests/check-version.sh keeps them equal.
 KIWI_SIGNER='derlocke-ng namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOgQc/J6GUopStnNbqhY0QM/k5krVteKyWj4e6qyZX+r'
@@ -218,7 +223,17 @@ root_from_own_clone() {
         root_owned_chain "$ROOT_CLONE" ||
             { echo "error: $ROOT_CLONE is not root-owned all the way up — refusing to use it" >&2; exit 1; }
         url="$(git -C "$ROOT_CLONE" remote get-url origin 2>/dev/null || true)"
-        rgit -C "$ROOT_CLONE" fetch --quiet --tags origin
+        (( FROM_COPY )) || rgit -C "$ROOT_CLONE" fetch --quiet --tags origin
+    elif (( FROM_COPY )); then
+        # The release comes from a copy on this machine that only root can
+        # write, and is checked against the key like one from the network;
+        # updates come from kiwi's own address.
+        root_owned_chain "$SRC" && [[ -d $SRC/.git ]] ||
+            { echo "error: --from-copy needs a git clone of kiwi-updater that root owns all the way up; $SRC is not" >&2; exit 1; }
+        url="$(self_url)"
+        rm -rf "$ROOT_CLONE"
+        rgit clone --quiet -- "$SRC" "$ROOT_CLONE"
+        rgit -C "$ROOT_CLONE" remote set-url origin -- "$url"
     else
         url="$(self_url)"
         rm -rf "$ROOT_CLONE"
@@ -230,6 +245,7 @@ root_from_own_clone() {
     chmod -R a+rX "$ROOT_CLONE"
     say "installing the system scope from $url${tag:+ ($tag)} — not from $SRC"
     local pass=(); (( FOR_ROOT )) && pass+=(--for-root); (( CLI_ONLY )) && pass+=(--cli-only)
+    (( FROM_COPY )) && pass+=(--from-copy)
     exec bash "$ROOT_CLONE/install.sh" "$ACTION" ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE} ${pass[@]+"${pass[@]}"}
 }
 
@@ -448,6 +464,7 @@ register_self() { # list-file repos-dir
         url="$(self_url)"
     else
         url="$(origin_url)"
+        (( FROM_COPY )) && url="$CANONICAL_URL"
     fi
     if [[ -z $url ]]; then
         say "note: no git origin found — self-update not registered"
@@ -456,7 +473,10 @@ register_self() { # list-file repos-dir
     list_has "$1" "$url" || echo "$url" >> "$1"
     local d="$2/kiwi-updater"
     if [[ "$(realpath "$SRC")" != "$(realpath -m "$d")" && ! -d "$d/.git" ]]; then
-        if [[ $EUID -eq 0 ]]; then rgit clone --quiet -- "$url" "$d"; else git clone --quiet "$url" "$d"; fi
+        if (( FROM_COPY )); then
+            git -c safe.directory='*' clone --quiet -- "$SRC" "$d"; git -C "$d" remote set-url origin -- "$url"
+        elif [[ $EUID -eq 0 ]]; then rgit clone --quiet -- "$url" "$d"
+        else git clone --quiet "$url" "$d"; fi
     fi
     [[ -d "$d/.git" ]] && self_marker "$d"
     say "self-update registered ($url)"
@@ -486,7 +506,7 @@ system_update() {
     [[ -x "$SYS_BIN/kiwi" ]] && as_root "$SYS_BIN/kiwi" update --system kiwi-updater && return 0
     say "could not update the root-owned copy of kiwi."
     say "  a copy from 1.2.1 or older cannot update itself; re-run the bootstrap once:"
-    say "  curl -fsSL https://raw.githubusercontent.com/derlocke-ng/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
+    say "  curl -fsSL https://raw.githubusercontent.com/$KIWI_ORG/kiwi-updater/main/get-kiwi.sh | bash -s -- --with-system"
     return 1
 }
 
@@ -536,7 +556,7 @@ user_install() {
     # here rather than trusted on first use — as root's bootstrap does.
     local own_pin="${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater/signers/kiwi-updater" origin
     origin="$(git -C "$SRC" remote get-url origin 2>/dev/null || true)"
-    if [[ ${origin%.git} == "${CANONICAL_URL%.git}" && ! -s $own_pin ]]; then
+    if { [[ ${origin%.git} == "${CANONICAL_URL%.git}" ]] || (( FROM_COPY )); } && [[ ! -s $own_pin ]]; then
         mkdir -p "$(dirname "$own_pin")"
         awk '{ $1 = "kiwi-updater"; print }' <<<"$KIWI_SIGNER" > "$own_pin"
         chmod 644 "$own_pin"
@@ -882,7 +902,8 @@ elif (( WITH_SYSTEM )) && [[ $ACTION == install ]]; then
     # root-owned copy exists yet that could do it instead. Password-gated, and
     # documented as the exception in the README.
     say "setting up the system scope (root)"
-    as_root bash "$SELF" install ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE}
+    copy=(); (( FROM_COPY )) && copy=(--from-copy)
+    as_root bash "$SELF" install ${SYSTEM_MODE:+--with-system=$SYSTEM_MODE} ${copy[@]+"${copy[@]}"}
 else
     "user_$ACTION"; installed_ok
     # Update and uninstall of the system half go through the root-owned copy —

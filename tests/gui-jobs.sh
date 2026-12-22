@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 - <<'PY'
 import sys
+import types
 from kiwi_apps.ui import main
 
 Win = next(c for c in vars(main).values()
@@ -96,6 +97,7 @@ check("category: case and spaces do not make another one",
 class Btn:
     def set_label(self, t): self.label = t
     def set_sensitive(self, v): self.on = v
+    def set_visible(self, v): self.seen = v
 
 
 class Upd:
@@ -103,6 +105,7 @@ class Upd:
 
     def __init__(self, *skipped):
         self._skipped, self.btn_updateall, self.busy, self.done = set(skipped), Btn(), False, None
+        self.btn_update_here, self.view, self.search = Btn(), "all:", types.SimpleNamespace(get_text=lambda: "")
 
     def _all(self):
         return [app("alpha", status="update-available"), app("alphorn", status="installed"),
@@ -268,6 +271,6 @@ check("an installed app that cannot be reached offers Check Again, not Install",
       main.action_label("unreachable", True) == "Check Again" and main.action_label("unreachable", False) == "Install")
 check("the other labels are as before",
       [main.action_label(s, True) for s in ("update-available", "partial", "installed")]
-      == ["Update", "Complete install", "Reinstall"] and main.action_label("not-installed", False) == "Install")
+      == ["Update", "Finish Install", "Reinstall"] and main.action_label("not-installed", False) == "Install")
 sys.exit(1 if bad else 0)
 PY

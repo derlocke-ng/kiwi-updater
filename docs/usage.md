@@ -129,36 +129,39 @@ password. What root may install, and when it asks, is described in
 
 ## Kiwi Apps (the desktop app)
 
-`kiwi-gui` shows the same apps as `kiwi list`. On the left are the search and
-the list: **Updates**, **Activity**, what is installed, and what is available.
-On the right is the app you chose: its publisher and version, what to do with
-it now (Install, Update, or **Open** for an app with a window), and its
-add-ons.
+`kiwi-gui` shows the same apps as `kiwi list`. On the left you choose what to
+look at: **All Apps**, **Installed**, **Updates**, **Activity**, or one of the
+categories. On the right are the apps, each with its version and its buttons:
+**Open** for an app with a window, **Update** or **Install**, and a menu with
+Reinstall, Uninstall and Details.
 
-![Kiwi Apps with Kiwi Proxy open: the list of apps on the left, its providers with an Install button each on the right](images/kiwi-apps.png)
+![Kiwi Apps: the categories on the left; on the right the apps, with Open, Update and Install buttons in each row](images/kiwi-apps.png)
 
-The button next to the search shows only one **category**, or changes the
-**order**: installed first, by name, or by category with a section for each.
-The chosen category stays above the list; a click takes it off.
-
-**Add-ons**, such as the providers of Kiwi Proxy, are on the page of the app
-they belong to, not in the list. The search finds them too, and leads to that
-page with the add-on marked. **Installed** next to an add-on offers to remove
-it.
+The search looks through all apps, whichever category is chosen. The menu next
+to it changes the order: updates first, then what is installed; by name; or by
+category. **Update All** installs every update; to leave one out, use the
+**Updates** page.
 
 **Install** asks in place first: what, from whom, which version, and for whom.
-**Details** opens the add-on's own page. An app with a part that installs as
-root gets a dialog that says why and names the release and its commit.
+An app with a part that installs as root gets a dialog that says why and names
+the release and its commit.
 
-![The question before an add-on is installed, below its row](images/kiwi-apps-question.png)
+![The question before an app is installed, in its row](images/kiwi-apps-question.png)
 
-Pictures of the app follow, if it has some; a click shows them full size.
-**App details**, at the end of the page, unfolds the rest: license and
-signature, what the app installs inside and outside your home
-directory, what it needs, its installer, what an update changes, the README,
-and the field that pins it to a version.
+A click on an app opens its page: its add-ons, its pictures, and the details,
+which are license and signature, what the app installs inside and outside your
+home directory, what it needs, its installer, what an update changes, the
+README, and the field that pins it to a version. The arrows on a picture show
+the next and the previous one; a click on it shows it full size. The arrow at
+the top left, Alt+Left or the mouse's back button returns to where you were:
+the category, the search, or the app an add-on belongs to.
 
-![App details: version, license, signed releases, what it installs](images/kiwi-apps-details.png)
+![The page of Kiwi Proxy: its providers with an Install button each, and its pictures](images/kiwi-apps-details.png)
+
+**Add-ons**, such as the providers of Kiwi Proxy, are on the page of the app
+they belong to, not in the list, unless they have an update. The search finds
+them too, and leads to that page with the add-on marked. **Installed** next to
+an add-on offers to remove it.
 
 **Updates** lists what is new, from which version to which. Untick what should
 wait; the button says how many it updates. Apps that could not be checked,
@@ -168,9 +171,10 @@ were not installed completely or are pinned are listed below.
 
 **Activity** shows what was installed, updated and removed, also by the
 background updates, and why something failed, with **Retry**. It reads
-`~/.local/share/kiwi-updater/activity`, which `kiwi` writes.
+`~/.local/share/kiwi-updater/activity`, which `kiwi` writes since 3.4.0. For
+apps that were last changed before that, **Earlier** shows when that was.
 
-In a narrow window the list comes first, and an app opens in its place.
+In a narrow window the left side, the list and an app's page take turns.
 
 Clicks are queued: install several apps in a row and they run one after the
 other, in as few password prompts as possible. The list first shows what is
@@ -182,7 +186,12 @@ fills as they finish. The output below it is `kiwi`'s own, unchanged.
 
 The gear button opens Preferences:
 
-- **Updates**: "Check while open" — Kiwi Apps checks for updates by itself
+- **Updates**: "Update in the background" shows when kiwi's timer last updated
+  your apps and when it does so next, and switches it on or off
+  (`systemctl --user enable --now kiwi-updater.timer`, or `disable`). The parts
+  of apps that run as root have their own rules, see
+  [Security](security.md).
+  "Check while open" — Kiwi Apps checks for updates by itself
   every minute, 5, 15 or 30 minutes, or every hour while its window is open,
   the same as pressing Refresh. It only shows what is new; you still press
   Update. The default is to check when you open it and when you press Refresh. A check never
@@ -206,7 +215,7 @@ These choices are in `~/.config/kiwi-updater/settings.json` and
 [Settings](#settings).) Versions before 2.9.0 kept them in `gui.conf`, which
 2.9.0 moves over.
 
-![Preferences: Packages, Appearance (app icon and style) and Window](images/kiwi-apps-preferences.png)
+![Preferences: Updates, Packages, Appearance (app icon and style) and Window](images/kiwi-apps-preferences.png)
 
 **Sources**, the second page of Preferences and an entry in the menu (☰), adds
 and removes catalogs, like `kiwi catalog add` and `remove` (see
@@ -309,6 +318,7 @@ kiwi also reads these environment variables. Root ignores all of them except
   | 8 | release it would update to | 17 | root lists this source (`1`/`0`; empty for user-only apps) |
   | 9 | category | 18 | title (manifest `TITLE`) |
   | | | 19 | the app it is an add-on of |
+  | | | 20 | desktop entry that opens it (manifest `DESKTOP_ID`) |
 
   Status is one of `installed`, `update-available`, `partial`,
   `not-installed`, `unreachable`.

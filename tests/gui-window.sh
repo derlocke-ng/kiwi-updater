@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/gui-window.sh — Kiwi Apps' real window on a virtual display (Xvfb),
-# with a stand-in for `kiwi`: the list and the search, an app's page with its
-# add-ons and the questions in it, what Update All updates, Activity,
+# with a stand-in for `kiwi`: the categories, the list with its buttons and the
+# search, an app's page with its add-ons, pictures and questions, what Update All updates, Activity,
 # Preferences with Sources while kiwi is slow or fails, the dialog before a
 # root install, and a narrow window. SHOTS=<dir> also saves pictures;
 # ADW_DEBUG_COLOR_SCHEME=prefer-dark makes it dark.
@@ -25,8 +25,10 @@ row() { # name scopes status version url desc newer category tags installed root
     row kiwi-killswitch "user system" not-installed 0.4.3 https://k.test/a/kiwi-killswitch.git "Blocks traffic without a VPN" "" "security " "vpn" "" "writes firewall rules"
     row gnome-monitor user installed 0.3.2 https://k.test/b/gnome-monitor.git "Display layouts" "" Desktop "screen" user
     row syncman user unreachable 0.7.0 https://k.test/b/syncman.git "Sync folders" "" Files "sync" user
-} > "$t/list"
-mkdir -p "$HOME/.local/share/kiwi-updater"
+} | awk -F'\t' -v OFS='\t' -v d="$t/clone" '$1 == "kiwi-fox" { $11 = d } 1' > "$t/list"
+mkdir "$t/clone"; echo x > "$t/clone/.kiwi-installed"
+mkdir -p "$HOME/.local/share/kiwi-updater" "$HOME/.local/share/applications"
+printf '[Desktop Entry]\nType=Application\nName=Kiwi Fox\nExec=touch %s/opened\n' "$t" > "$HOME/.local/share/applications/eu.kiwinetwork.KiwiFox.desktop"
 now=$(date +%s)
 printf '%s\t%s\n' "$((now-90000))" "install	gnome-monitor	ok	0.3.2	you	" "$((now-7200))" "update	kiwi-fox	failed	1.0.0	timer	kiwi-fox: the update step failed" \
     "$((now-3600))" "uninstall	old-tool	ok	1.0	you	" > "$HOME/.local/share/kiwi-updater/activity"
@@ -56,7 +58,19 @@ case "\$*" in
     "info --porcelain"*)      printf 'depends_installs_system=\ntarget_user=%s\ntarget_ref_user=v0.4.3\ntarget_system=%s\ntarget_ref_system=v0.4.3\n' $A $B ;;
 esac
 SH
-chmod +x "$t/bin/kiwi"; export PATH="$t/bin:$PATH"
+echo enabled > "$t/timer"
+cat > "$t/bin/systemctl" <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$t/timercalls"
+case "\$*" in
+    *"show kiwi-updater.timer"*)   cat "$t/timer" ;;
+    *"show kiwi-updater.service"*) echo exit-code ;;
+    *list-timers*)                 echo '[{"next":$((now+3600))000000,"last":$((now-60))000000,"unit":"kiwi-updater.timer"}]' ;;
+    *" enable "*)                  echo enabled > "$t/timer" ;;
+    *" disable "*)                 [[ ! -e "$t/timerfail" ]] || { echo "no bus" >&2; exit 1; }; echo disabled > "$t/timer" ;;
+esac
+SH
+chmod +x "$t/bin/kiwi" "$t/bin/systemctl"; export PATH="$t/bin:$PATH"
 
 Xvfb :97 -screen 0 1100x820x24 -nolisten tcp >/dev/null 2>&1 & xpid=$!
 export DISPLAY=:97 GDK_BACKEND=x11 GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 GTK_A11Y=none
@@ -115,7 +129,27 @@ def labels(w):
 
 
 def listed(win):
-    return [r.key for r in win._rows()]
+    """The apps in the list, in the order they are shown."""
+    return list(win.app_rows)
+
+
+def side(win):
+    out, i = [], 0
+    while (r := win.side.get_row_at_index(i)) is not None:
+        out.append(r.key)
+        i += 1
+    return out
+
+
+def click_side(win, key):
+    win.side.get_row_at_index(side(win).index(key)).emit("activate")
+
+
+def kids(w):
+    c = w.get_first_child()
+    while c is not None:
+        yield c
+        c = c.get_next_sibling()
 
 
 def calls(prefix):
@@ -161,25 +195,76 @@ def go(app):
     win = app.get_active_window()
     spin(lambda: win.store.get_n_items() == 7 and not win.refreshing)
     spin(most=0.6)
-    check("the list: Updates, Activity, what is installed, what is available; add-ons are on their app's page",
-          listed(win) == ["updates:", "activity:", "gnome-monitor", "kiwi-fox", "kiwi-proxy", "syncman", "kiwi-killswitch"], listed(win))
-    side = " | ".join(l.get_text() for l in labels(win.side))
-    check("titles for people, sections, and the number of updates",
-          all(x in side for x in ("GNOME Monitor", "Kiwi Kill Switch", "Installed", "Available", "Updates | 2")), side)
-    check("the first app is open", win.shown == "gnome-monitor" and win.side.get_selected_row().key == "gnome-monitor", win.shown)
+    everything = ["kiwi-fox", "kiwi-proxy", "gnome-monitor", "syncman", "kiwi-killswitch"]
+    check("the list: updates first, then installed, then the rest; add-ons are on their app's page", listed(win) == everything, listed(win))
+    check("the left side: the views and every category", side(win) == ["all:", "installed:", "updates:", "activity:", "cat:desktop", "cat:files",
+                                                                         "cat:network", "cat:security"], side(win))
+    text = " | ".join(l.get_text() for l in labels(win.side))
+    check("one 'Security', add-ons not counted", "Security | 2" in text and "Network | 1" in text and "Updates | 2" in text, text)
+    text = page_text(win)
+    check("titles for people, sections, versions", all(x in text for x in (
+        "GNOME Monitor", "Kiwi Kill Switch", "Update Available", "Installed", "Not Installed", "1.0.0 → 1.1.0", "2 add-ons · ")), text)
+    shot("0-apps")
+    check("Open is there for the app that has a window, and only for it", texts(win.content, Gtk.Button).count("Open") == 1)
+    press(win, "Open"); spin(lambda: os.path.exists(T + "/opened"), 5)
+    check("and starts it", os.path.exists(T + "/opened"))
 
-    spin(lambda: win.page.shots.get_visible(), 4); spin(most=0.5)
-    car = win.page.shots.get_first_child()
-    check("its pictures are on the page, none from outside its folder", car is not None and car.get_n_pages() == 2
-          and win.page.shots.get_mapped(), car and car.get_n_pages())
+    # a category: one click there, one click back
+    click_side(win, "cat:security"); spin(most=0.4)
+    check("a category shows its apps", listed(win) == ["kiwi-fox", "kiwi-killswitch"] and win.apps_title.get_label() == "Security"
+          and not win.btn_update_here.get_visible(), listed(win))
+    shot("0-category")
+    click_side(win, "installed:"); spin(most=0.4)
+    check("Installed shows what is installed", listed(win) == everything[:4], listed(win))
+    click_side(win, "all:"); spin(most=0.4)
+    check("and All Apps everything", listed(win) == everything and win.btn_update_here.get_visible())
+    for i, names in ((1, ["gnome-monitor", "kiwi-fox", "kiwi-killswitch", "kiwi-proxy", "syncman"]),
+                     (2, ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"]), (0, everything)):
+        win.sort_drop.set_selected(i); spin(most=0.4)
+        check("the order: " + win.SORTS[i][1], listed(win) == names and win.settings["sort"] == win.SORTS[i][0], listed(win))
+
+    # a question in the list, and the place in the list
+    win.set_default_size(900, 420); spin(most=0.6)
+    adj = win.apps_scroll.get_vadjustment(); adj.set_value(150); spin(most=0.3)
+    at = adj.get_value()
+    win._ask("syncman"); spin(most=0.6)
+    at = adj.get_value(); box = win.app_rows["syncman"].question
+    ok, r = box.compute_bounds(win.apps_scroll)
+    check("the whole question is in view", ok and r.get_y() >= 0 and r.get_y() + r.get_height() <= win.apps_scroll.get_height() + 1,
+          (r.get_y(), r.get_height(), win.apps_scroll.get_height()))
+    check("asked in the row", win.app_rows["syncman"].question is not None and "Remove Syncman?" in page_text(win))
+    lines = open(T + "/list").read()
+    open(T + "/list", "w").write(lines.replace("Display layouts", "Display layouts and more"))
+    win.refresh(check_only=True); spin(lambda: "layouts and more" in win._names["gnome-monitor"]["desc"], 5); spin(most=0.5)
+    check("a refresh leaves the list where it was, and the question open", at > 50 and abs(adj.get_value() - at) < 2
+          and win.app_rows["syncman"].question is not None, (at, adj.get_value()))
+    win.open_app("syncman"); spin(most=0.5); win.back(); spin(most=0.5)
+    check("and so does the way to an app and back", win.page is None and abs(adj.get_value() - at) < 30, (at, adj.get_value()))
+    press(win, "Cancel"); spin(most=0.3)
+    check("Cancel closes the question", win.app_rows["syncman"].question is None and not win.asking)
+    win.set_default_size(1100, 820); spin(most=0.5)
+
+    # pictures: the arrows
+    win.open_app("gnome-monitor"); spin(lambda: win.page.shots.get_visible(), 4); spin(most=0.5)
+    over = win.page.shots.get_first_child()
+    car = over.get_child()
+    check("its pictures are on the page, none from outside its folder", car.get_n_pages() == 2 and win.page.shots.get_mapped(), car.get_n_pages())
+    arrows = [c for c in kids(over) if isinstance(c, Gtk.Button)]
+    prev, nxt = arrows
+    check("the first picture: only Next", nxt.get_visible() and not prev.get_visible())
     shot("0-pictures")
+    nxt.emit("clicked"); spin(lambda: car.get_position() > 0.99, 4)
+    check("Next shows the second, then only Previous", car.get_position() > 0.99 and prev.get_visible() and not nxt.get_visible(), car.get_position())
+    prev.emit("clicked"); spin(lambda: car.get_position() < 0.01, 4)
+    check("Previous goes back", car.get_position() < 0.01 and nxt.get_visible())
 
     # an app with add-ons, as in the design
-    win.open_app("kiwi-proxy"); spin(most=1.0)
+    win.show_view("all:"); win.open_app("kiwi-proxy"); spin(most=1.0)
     text = page_text(win)
     check("an app: publisher and versions, its providers", "a · 0.9.0 → 1.0.0" in text and "Providers" in text
           and "1 installed" in text and "Tor" in text and "VPN" in text, text)
-    check("App details are folded", not win.page.details.get_expanded() and "Before you run it" not in text)
+    check("its details are there without a click: installer, updates, source",
+          all(x in text for x in ("Before you run it", "Pin to a tag", "Repository")), text)
     shot("1-app")
     press(win, "Install"); spin(most=0.4)
     text = page_text(win)
@@ -191,56 +276,47 @@ def go(app):
     press(win, "Installed"); spin(most=0.3)
     check("Installed offers to remove", "Remove Tor from Kiwi Proxy?" in page_text(win), page_text(win))
     press(win, "Details"); spin(most=0.6)
-    check("Details opens the add-on's own page, with the way back", win.shown == "kiwi-plugin-tor" and press(win, "‹ Kiwi Proxy"))
+    check("Details opens the add-on's own page, with the way back", win.page.app["name"] == "kiwi-plugin-tor" and win.btn_back.get_visible())
+    win.btn_back.emit("clicked")
     spin(most=0.5)
-    check("back at the app, the add-on marked", win.shown == "kiwi-proxy" and win.page.hit == "kiwi-plugin-tor")
-    win.page.details.set_expanded(True); spin(most=0.8)
-    check("App details: installer, updates, source", all(x in page_text(win) for x in ("Before you run it", "Pin to a tag", "Repository")), page_text(win))
-    shot("3-details")
+    check("back at the app, the add-on marked", win.page.app["name"] == "kiwi-proxy" and win.page.hit == "kiwi-plugin-tor")
+    win.btn_back.emit("clicked"); spin(most=0.4)
+    check("Back leads to the list", win.page is None and win.apps_view.get_mapped() and not win.btn_back.get_visible())
+
+    # Back goes to where you were, not to All Apps
+    click_side(win, "cat:security"); win.open_app("kiwi-fox"); spin(most=0.4); win.back(); spin(most=0.4)
+    check("and the arrow keys go on from that app", win.get_focus() is win.app_rows["kiwi-fox"], win.get_focus())
+    check("back to the category", win.view == "cat:security" and win.page is None and listed(win) == ["kiwi-fox", "kiwi-killswitch"])
+    win.show_updates(); win.open_app("kiwi-proxy"); win.open_app("kiwi-plugin-tor"); win.open_app("kiwi-proxy"); spin(most=0.4)
+    win.back(); spin(most=0.4)
+    check("back to Updates, and not in circles", win.view == "updates:" and win.page is None and win.updates_stack.get_mapped())
+    win.show_view("all:"); win.search.set_text("tor"); spin(most=0.4); win.open_app("kiwi-plugin-tor"); spin(most=0.4)
+    check("an add-on reached without its app links to it", "Add-on of Kiwi Proxy" in texts(win.content, Gtk.Button))
+    win.back(); spin(most=0.4)
+    check("back to the search", listed(win)[0] == "kiwi-plugin-tor" and win.search.get_text() == "tor")
+    win.search.set_text("")
 
     # search
-    win.search.set_text("Kiwi Fox"); spin(most=0.5)
-    check("searching 'Kiwi Fox' finds kiwi-fox", listed(win) == ["kiwi-fox"], listed(win))
+    win.show_view("cat:files"); win.search.set_text("Kiwi Fox"); spin(most=0.5)
+    check("searching 'Kiwi Fox' finds kiwi-fox, from any category", listed(win) == ["kiwi-fox"] and win.view == "all:", listed(win))
     win.search.set_text("tor"); spin(most=0.5)
-    side = " | ".join(l.get_text() for l in labels(win.side))
-    check("searching 'tor' finds the add-on and says for which app", listed(win)[0] == "kiwi-plugin-tor" and "For Kiwi Proxy" in side, side)
-    win.open_app("syncman"); win.search.emit("activate"); spin(most=0.6)
-    check("Enter opens the app with the add-on marked", win.shown == "kiwi-proxy" and win.page.hit == "kiwi-plugin-tor"
-          and win.side.get_selected_row().key == "kiwi-plugin-tor", win.shown)
+    text = page_text(win)
+    check("searching 'tor' finds the add-on and says for which app", listed(win)[0] == "kiwi-plugin-tor" and "For Kiwi Proxy" in text, text)
     shot("4-search")
-    win.search.set_text("zzz"); spin(most=0.4)
+    win.search.emit("activate"); spin(most=0.6)
+    check("Enter opens the app with the add-on marked", win.page is not None and win.page.app["name"] == "kiwi-proxy"
+          and win.page.hit == "kiwi-plugin-tor")
+    win.back(); win.search.set_text("zzz"); spin(most=0.4)
     check("no match says so and offers to clear", win.none.get_visible() and win.none_text.get_label() == "No results")
     win.none_btn.emit("clicked"); spin(most=0.4)
-    check("and clears", len(listed(win)) == 7)
-
-    # category and order, beside the search
-    menu = win.filter_btn.get_menu_model().get_item_link(0, "section")
-    items = [menu.get_item_attribute_value(i, "label", None).get_string() for i in range(menu.get_n_items())]
-    check("the categories, one 'Security', add-ons not counted",
-          items == ["All  (5)", "Desktop  (1)", "Files  (1)", "Network  (1)", "Security  (2)"], items)
-    win.set_category("security"); spin(most=0.4)
-    check("a category shows its apps, and stays in sight", listed(win) == ["kiwi-fox", "kiwi-killswitch"]
-          and win.cat_btn.get_visible() and win.cat_btn.get_label().startswith("Security"), listed(win))
-    shot("4-category")
-    win.search.set_text("tor"); spin(most=0.4)
-    check("together with the search", listed(win) == [] and win.none_btn.get_label() == "Show All", listed(win))
-    win.none_btn.emit("clicked"); spin(most=0.4)
-    check("Show All takes both off", len(listed(win)) == 7 and not win.cat_btn.get_visible(), listed(win))
-    sort = win.lookup_action("sort")
-    sort.activate(GLib.Variant("s", "category")); spin(most=0.4)
-    side = [l.get_text() for l in labels(win.side) if l.has_css_class("kiwi-label")]
-    check("by category: one section each", side == ["Desktop", "Files", "Network", "Security"]
-          and listed(win)[2:] == ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"], (side, listed(win)))
-    shot("4-by-category")
-    sort.activate(GLib.Variant("s", "name")); spin(most=0.4)
-    check("by name", listed(win)[2:] == ["gnome-monitor", "kiwi-fox", "kiwi-killswitch", "kiwi-proxy", "syncman"], listed(win))
-    check("the order is kept for the next time", win.settings["sort"] == "name")
-    sort.activate(GLib.Variant("s", "state")); spin(most=0.3)
+    check("and clears", listed(win) == everything, listed(win))
+    win.search.set_text("tor"); spin(most=0.4); click_side(win, "cat:network"); spin(most=0.5)
+    check("a category ends the search", listed(win) == ["kiwi-proxy"] and win.view == "cat:network" and not win.search.get_text(), listed(win))
 
     # updates: what is ticked is what is updated
     win.show_updates(); spin(most=0.6)
     text = page_text(win)
-    check("Updates: versions, and what could not be checked", "1.0.0 → 1.1.0 · My account" in text
+    check("Updates: when it was checked, versions, and what could not be checked", "Last checked: Today" in text and "1 app could not be checked" in text and "1.0.0 → 1.1.0 · My account" in text
           and "Could not be checked" in text and "Syncman" in text, text)
     done = []
     real, win.run_action = win.run_action, lambda verb, names, **k: done.append((verb, names))
@@ -255,9 +331,11 @@ def go(app):
 
     win.show_activity(); spin(most=0.6)
     text = page_text(win)
+    text, _, earlier = text.partition("Earlier")
     check("Activity: newest first, the timer's failure with its reason",
           text.index("Uninstalled Old Tool") < text.index("Could not update Kiwi Fox") < text.index("Installed GNOME Monitor 0.3.2")
           and "in the background" in text and "the update step failed" in text, text)
+    check("what kiwi has no record of, with the time of its last change", "Kiwi Fox 1.0.0" in earlier and "GNOME" not in earlier, earlier)
     check("and Retry for it", "Retry" in texts(win.content, Gtk.Button))
     shot("6-activity")
 
@@ -284,6 +362,15 @@ def go(app):
     # General: a write that fails without a word, then a read that fails
     p.set_visible_page(p.general)
     spin(lambda: p.deps_row.get_sensitive())
+    spin(lambda: p.timer_row.get_sensitive(), 4)
+    said = p.timer_row.get_subtitle()
+    check("background updates: on, the last run and that it failed, the next run", p.timer_row.get_active()
+          and "Last run: " in said and "failed (see Activity)" in said and "next: about " in said, said)
+    p.timer_row.set_active(False); spin(lambda: p.timer_row.get_sensitive(), 4)
+    check("switched off", open(T + "/timer").read().strip() == "disabled" and not p.timer_row.get_active() and "next" not in p.timer_row.get_subtitle())
+    p.timer_row.set_active(True); spin(lambda: p.timer_row.get_sensitive(), 4)
+    open(T + "/timerfail", "w").close(); p.timer_row.set_active(False); spin(lambda: p.timer_row.get_sensitive(), 4)
+    check("a switch that fails goes back", p.timer_row.get_active())
     check("the setting shows what kiwi answered", p.deps_row.get_selected() == 0 and p._deps_value == "ask")
     p.deps_row.set_selected(2)
     said = []
@@ -329,11 +416,12 @@ def go(app):
     open(T + "/list", "w").write(lines + "\n")
     win.refresh(check_only=True); spin(lambda: win._names["kiwi-killswitch"].is_installed, 5); spin(most=0.5)
     page = win.page
-    check("after the install the open page offers no Install", page.action_btn is None and page.app.is_installed)
+    check("after the install the open page offers no Install", "Install" not in texts(page.top, Gtk.Button) and page.app.is_installed)
 
     # narrow: the list, then the page, and the way back
     win.set_default_size(360, 740); spin(most=1.5)
-    check("narrow: the list first", win.narrow and win.split.get_collapsed() and not win.split.get_show_content())
+    check("narrow: the page stays, the left side is a step back", win.narrow and win.split.get_collapsed() and win.split.get_show_content())
+    win.back(); spin(most=0.5)
     shot("11-narrow-list")
     need = {"list": widest(win.split)} if win.split.measure(Gtk.Orientation.HORIZONTAL, -1)[0] > 360 else {}
     for name, call in (("app", lambda: win.open_app("kiwi-proxy")), ("updates", win.show_updates), ("activity", win.show_activity)):
@@ -342,9 +430,10 @@ def go(app):
             need[name] = widest(win.split)
         shot("12-narrow-" + name)
     check("narrow: everything fits 360 pixels", not need, need)
-    check("narrow: a way back to the list", win.btn_back.get_visible())
+    check("narrow: a way back", win.btn_back.get_visible())
     win.btn_back.emit("clicked"); spin(most=0.5)
-    check("and it leads there", not win.split.get_show_content() and not win.btn_back.get_visible())
+    shot("13-narrow-side")
+    check("and it leads to the categories", not win.split.get_show_content() and not win.btn_back.get_visible())
     app.quit()
 
 

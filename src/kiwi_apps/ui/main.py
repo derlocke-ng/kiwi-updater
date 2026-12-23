@@ -2183,7 +2183,13 @@ class Window(Adw.ApplicationWindow):
         self.btn_update_here.connect("clicked", self._on_update_all)
         head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         head.append(self.apps_title)
-        head.append(self.btn_update_here)
+        # as high without the button as with it, so the cards below stay where they are
+        strut = Gtk.Button(label=" ", opacity=0, sensitive=False, can_focus=False, can_target=False,
+                           accessible_role=Gtk.AccessibleRole.PRESENTATION)
+        place = Gtk.Grid()
+        place.attach(strut, 0, 0, 1, 1)
+        place.attach(self.btn_update_here, 0, 0, 1, 1)
+        head.append(place)
 
         self.none = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, visible=False, margin_top=12)
         self.none_text = label("", "kiwi-sub", wrap=True)
@@ -2287,7 +2293,8 @@ class Window(Adw.ApplicationWindow):
                                            label(section, "kiwi-section"))
                     grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
                                        min_children_per_line=1, max_children_per_line=4,
-                                       row_spacing=12, column_spacing=12)
+                                       row_spacing=12, column_spacing=12,
+                                       valign=Gtk.Align.START)      # few cards do not grow into the free space
                     grid.connect("child-activated", lambda _g, c: self._open_card(c))
                     self.groups.append(grid)
                 shown += 1
@@ -2339,7 +2346,10 @@ class Window(Adw.ApplicationWindow):
         head.append(text)
 
         desc = label("For %s" % host.title if host is not None else a["desc"], "kiwi-sub", wrap=True,
-                     ellipsize=Pango.EllipsizeMode.END, lines=2, vexpand=True, valign=Gtk.Align.START)
+                     ellipsize=Pango.EllipsizeMode.END, lines=2, hexpand=True, valign=Gtk.Align.START)
+        text = Gtk.Grid()
+        text.attach(label("\n", "kiwi-sub"), 0, 0, 1, 1)       # always two lines high, so all cards are the same
+        text.attach(desc, 0, 0, 1, 1)
         foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         if a["pinned"]:
             foot.append(pill("Pinned", "warn", "Stays at %s" % a["pinned"]))
@@ -2357,7 +2367,7 @@ class Window(Adw.ApplicationWindow):
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=self.CARD_WIDTH - 28,
                       margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
-        for part in (head, desc, foot):
+        for part in (head, text, foot):
             box.append(part)
         cell = Adw.Bin(child=box)
         cell.set_layout_manager(CardLayout())

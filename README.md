@@ -15,7 +15,7 @@ background — itself included. No accounts, no store, no vendor.
   are installed by a root-owned copy of kiwi, only from sources root lists,
   and updated without a password only to releases signed by a key root pinned
 
-![Kiwi Apps: the categories on the left; on the right the apps, with Open, Update and Install buttons in each row](docs/images/kiwi-apps.png)
+![Kiwi Apps: the categories on the left; on the right the apps as cards, three beside each other, with Open, Update and Install buttons](docs/images/kiwi-apps.png)
 
 > [!NOTE]
 > Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release.

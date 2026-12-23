@@ -72,7 +72,7 @@ esac
 SH
 chmod +x "$t/bin/kiwi" "$t/bin/systemctl"; export PATH="$t/bin:$PATH"
 
-Xvfb :97 -screen 0 1100x820x24 -nolisten tcp >/dev/null 2>&1 & xpid=$!
+Xvfb :97 -screen 0 1300x820x24 -nolisten tcp >/dev/null 2>&1 & xpid=$!
 export DISPLAY=:97 GDK_BACKEND=x11 GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 GTK_A11Y=none
 for _ in {1..50}; do [[ -S /tmp/.X11-unix/X97 ]] && break; sleep 0.1; done
 cat > "$t/drive.py" <<'PY'
@@ -130,7 +130,7 @@ def labels(w):
 
 def listed(win):
     """The apps in the list, in the order they are shown."""
-    return list(win.app_rows)
+    return list(win.cards)
 
 
 def side(win):
@@ -196,14 +196,14 @@ def go(app):
     spin(lambda: win.store.get_n_items() == 7 and not win.refreshing)
     spin(most=0.6)
     everything = ["kiwi-fox", "kiwi-proxy", "gnome-monitor", "syncman", "kiwi-killswitch"]
-    check("the list: updates first, then installed, then the rest; add-ons are on their app's page", listed(win) == everything, listed(win))
+    check("the start page: updates first, then installed, then the rest; add-ons are on their app's page", listed(win) == everything, listed(win))
     check("the left side: the views and every category", side(win) == ["all:", "installed:", "updates:", "activity:", "cat:desktop", "cat:files",
                                                                          "cat:network", "cat:security"], side(win))
     text = " | ".join(l.get_text() for l in labels(win.side))
     check("one 'Security', add-ons not counted", "Security | 2" in text and "Network | 1" in text and "Updates | 2" in text, text)
     text = page_text(win)
-    check("titles for people, sections, versions", all(x in text for x in (
-        "GNOME Monitor", "Kiwi Kill Switch", "Update Available", "Installed", "Not Installed", "1.0.0 → 1.1.0", "2 add-ons · ")), text)
+    check("titles for people, versions, what is installed", all(x in text for x in (
+        "GNOME Monitor", "Kiwi Kill Switch", "Installed", "1.0.0 → 1.1.0", " · 2 add-ons")), text)
     shot("0-apps")
     check("Open is there for the app that has a window, and only for it", texts(win.content, Gtk.Button).count("Open") == 1)
     press(win, "Open"); spin(lambda: os.path.exists(T + "/opened"), 5)
@@ -215,33 +215,59 @@ def go(app):
           and not win.btn_update_here.get_visible(), listed(win))
     shot("0-category")
     click_side(win, "installed:"); spin(most=0.4)
-    check("Installed shows what is installed", listed(win) == everything[:4], listed(win))
+    check("Installed shows what is installed", listed(win) == everything[:4] and not texts(win.groups, Gtk.Button).count("Security"), listed(win))
     click_side(win, "all:"); spin(most=0.4)
     check("and All Apps everything", listed(win) == everything and win.btn_update_here.get_visible())
-    for i, names in ((1, ["gnome-monitor", "kiwi-fox", "kiwi-killswitch", "kiwi-proxy", "syncman"]),
-                     (2, ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"]), (0, everything)):
+    win.MANY = 4; win._apps_key = None; win._fill_apps()
+    check("many apps: grouped by category by itself, and not saved as a choice", win.sort == "category"
+          and listed(win) == ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"] and win.settings["sort"] == "auto", listed(win))
+    del win.MANY; win._fill_apps()
+    for i, names in ((2, ["gnome-monitor", "kiwi-fox", "kiwi-killswitch", "kiwi-proxy", "syncman"]),
+                     (0, ["gnome-monitor", "syncman", "kiwi-proxy", "kiwi-fox", "kiwi-killswitch"]), (1, everything)):
         win.sort_drop.set_selected(i); spin(most=0.4)
         check("the order: " + win.SORTS[i][1], listed(win) == names and win.settings["sort"] == win.SORTS[i][0], listed(win))
 
-    # a question in the list, and the place in the list
-    win.set_default_size(900, 420); spin(most=0.6)
+    # a grid: three beside each other, four in a large window, one in a narrow one
+    win.sort_drop.set_selected(2)
+
+    def across():
+        tops = [c.compute_bounds(win.groups)[1].get_y() for c in win.cards.values()]
+        return tops.count(tops[0])
+    for width, n in ((1040, 3), (1270, 4), (760, 2)):
+        win.set_default_size(width, 740); spin(most=0.6)
+        check("%d pixels: %d cards beside each other" % (width, n), across() == n, across())
+    st = Gtk.Settings.get_default(); font = st.get_property("gtk-font-name")
+    win.set_default_size(1040, 740); st.set_property("gtk-font-name", "Sans 14"); spin(most=0.8)
+    check("a large font: still 3 beside each other", across() == 3, across())
+    st.set_property("gtk-font-name", font); spin(most=0.4)
+    win.sort_drop.set_selected(0); win.FIRST = 1; win._apps_key = None; win._fill_apps(); spin(most=0.4)
+    heads = [c for c in kids(win.groups) if isinstance(c, Gtk.Button)]
+    check("a heading for each category", [c.get_tooltip_text() for c in heads] == ["Show Desktop", "Show Files", "Show Network", "Show Security"], len(heads))
+    check("a category with more apps than fit says how many", listed(win)[-1] == "kiwi-fox" and "Show All 2" in page_text(win), listed(win))
+    del win.FIRST
+    heads[3].emit("clicked"); spin(most=0.4)
+    check("a click on it shows the category", win.view == "cat:security" and win.apps_title.get_label() == "Security"
+          and listed(win) == ["kiwi-fox", "kiwi-killswitch"])
+    win.sort_drop.set_selected(1); spin(most=0.3)
+
+    # the question before an install, and the place in the grid
+    win.show_view("cat:security"); win._ask("kiwi-killswitch"); spin(most=0.6)
+    dlg = win.get_visible_dialog()
+    check("Install asks first, what and from whom", dlg is not None and dlg.get_heading() == "Install Kiwi Kill Switch?"
+          and "a · " in dlg.get_body() and not calls("install"), dlg and dlg.get_body())
+    shot("0-question")
+    dlg.emit("response", "cancel"); dlg.force_close(); spin(most=0.5)
+    check("Cancel installs nothing", not calls("install"))
+    win.show_view("all:")
+    win.set_default_size(700, 420); spin(most=0.6)
     adj = win.apps_scroll.get_vadjustment(); adj.set_value(150); spin(most=0.3)
     at = adj.get_value()
-    win._ask("syncman"); spin(most=0.6)
-    at = adj.get_value(); box = win.app_rows["syncman"].question
-    ok, r = box.compute_bounds(win.apps_scroll)
-    check("the whole question is in view", ok and r.get_y() >= 0 and r.get_y() + r.get_height() <= win.apps_scroll.get_height() + 1,
-          (r.get_y(), r.get_height(), win.apps_scroll.get_height()))
-    check("asked in the row", win.app_rows["syncman"].question is not None and "Remove Syncman?" in page_text(win))
     lines = open(T + "/list").read()
     open(T + "/list", "w").write(lines.replace("Display layouts", "Display layouts and more"))
     win.refresh(check_only=True); spin(lambda: "layouts and more" in win._names["gnome-monitor"]["desc"], 5); spin(most=0.5)
-    check("a refresh leaves the list where it was, and the question open", at > 50 and abs(adj.get_value() - at) < 2
-          and win.app_rows["syncman"].question is not None, (at, adj.get_value()))
+    check("a refresh leaves the grid where it was", at > 50 and abs(adj.get_value() - at) < 2, (at, adj.get_value()))
     win.open_app("syncman"); spin(most=0.5); win.back(); spin(most=0.5)
     check("and so does the way to an app and back", win.page is None and abs(adj.get_value() - at) < 30, (at, adj.get_value()))
-    press(win, "Cancel"); spin(most=0.3)
-    check("Cancel closes the question", win.app_rows["syncman"].question is None and not win.asking)
     win.set_default_size(1100, 820); spin(most=0.5)
 
     # pictures: the arrows
@@ -285,7 +311,7 @@ def go(app):
 
     # Back goes to where you were, not to All Apps
     click_side(win, "cat:security"); win.open_app("kiwi-fox"); spin(most=0.4); win.back(); spin(most=0.4)
-    check("and the arrow keys go on from that app", win.get_focus() is win.app_rows["kiwi-fox"], win.get_focus())
+    check("and the arrow keys go on from that app", win.get_focus() is win.cards["kiwi-fox"], win.get_focus())
     check("back to the category", win.view == "cat:security" and win.page is None and listed(win) == ["kiwi-fox", "kiwi-killswitch"])
     win.show_updates(); win.open_app("kiwi-proxy"); win.open_app("kiwi-plugin-tor"); win.open_app("kiwi-proxy"); spin(most=0.4)
     win.back(); spin(most=0.4)
@@ -299,6 +325,9 @@ def go(app):
     # search
     win.show_view("cat:files"); win.search.set_text("Kiwi Fox"); spin(most=0.5)
     check("searching 'Kiwi Fox' finds kiwi-fox, from any category", listed(win) == ["kiwi-fox"] and win.view == "all:", listed(win))
+    win.search.set_text("network"); spin(most=0.5)
+    text = page_text(win)
+    check("apps and add-ons found have a heading each", "| Apps |" in text and "| Add-ons |" in text, text)
     win.search.set_text("tor"); spin(most=0.5)
     text = page_text(win)
     check("searching 'tor' finds the add-on and says for which app", listed(win)[0] == "kiwi-plugin-tor" and "For Kiwi Proxy" in text, text)

@@ -3,6 +3,25 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.0 — unreleased
+
+**Kiwi Apps: the apps are cards again.** 3.5.0's one long list was not good to
+look at, and would not have been good to use with many apps.
+
+- All Apps, Installed, the categories and the search show the apps as cards,
+  one to four beside each other, with a larger icon, two lines of description,
+  whether the app is installed, and its buttons.
+- With more than 24 apps, All Apps is grouped by category: the first six of
+  each, and a click on a category's heading shows the rest. The menu next to
+  the search chooses this, or another order, at any time.
+- Install on a card asks in a dialog; on an app's page it asks in place as
+  before.
+- On Ubuntu 24.04 an app's page showed no installer and no README. Fixed.
+- The packages for Debian and Ubuntu in the install guide now include
+  `python3-gi-cairo`; without it the progress kiwi stayed empty.
+- Many apps no longer make the window slow: 300 apps are shown in about half a
+  second.
+
 ## 3.5.0 — 2026-12-22
 
 **Kiwi Apps: made for managing several apps.** 3.4.0's list on the left with

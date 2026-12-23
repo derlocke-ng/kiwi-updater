@@ -131,22 +131,26 @@ password. What root may install, and when it asks, is described in
 
 `kiwi-gui` shows the same apps as `kiwi list`. On the left you choose what to
 look at: **All Apps**, **Installed**, **Updates**, **Activity**, or one of the
-categories. On the right are the apps, each with its version and its buttons:
+categories. On the right are the apps as cards, one to four beside each other,
+depending on the width of the window. Each has its version and its buttons:
 **Open** for an app with a window, **Update** or **Install**, and a menu with
 Reinstall, Uninstall and Details.
 
-![Kiwi Apps: the categories on the left; on the right the apps, with Open, Update and Install buttons in each row](images/kiwi-apps.png)
+![Kiwi Apps: the categories on the left; on the right the apps as cards, three beside each other, with Open, Update and Install buttons](images/kiwi-apps.png)
 
 The search looks through all apps, whichever category is chosen. The menu next
-to it changes the order: updates first, then what is installed; by name; or by
-category. **Update All** installs every update; to leave one out, use the
-**Updates** page.
+to it changes the order: by category; updates first, then what is installed; or
+by name. By category, All Apps shows the first six apps of each category, and a
+click on the category's heading shows all of them. Until you choose an order,
+it is by category with more than 24 apps and updates first with fewer.
+**Update All** installs every update; to leave one out, use the **Updates**
+page.
 
-**Install** asks in place first: what, from whom, which version, and for whom.
+**Install** asks first: what, from whom, which version, and for whom.
 An app with a part that installs as root gets a dialog that says why and names
 the release and its commit.
 
-![The question before an app is installed, in its row](images/kiwi-apps-question.png)
+![The question before an app is installed](images/kiwi-apps-question.png)
 
 A click on an app opens its page: its add-ons, its pictures, and the details,
 which are license and signature, what the app installs inside and outside your
@@ -159,7 +163,7 @@ the category, the search, or the app an add-on belongs to.
 ![The page of Kiwi Proxy: its providers with an Install button each, and its pictures](images/kiwi-apps-details.png)
 
 **Add-ons**, such as the providers of Kiwi Proxy, are on the page of the app
-they belong to, not in the list, unless they have an update. The search finds
+they belong to, not among the apps, unless they have an update. The search finds
 them too, and leads to that page with the add-on marked. **Installed** next to
 an add-on offers to remove it.
 
@@ -174,7 +178,7 @@ background updates, and why something failed, with **Retry**. It reads
 `~/.local/share/kiwi-updater/activity`, which `kiwi` writes since 3.4.0. For
 apps that were last changed before that, **Earlier** shows when that was.
 
-In a narrow window the left side, the list and an app's page take turns.
+In a narrow window the left side, the apps and an app's page take turns.
 
 Clicks are queued: install several apps in a row and they run one after the
 other, in as few password prompts as possible. The list first shows what is

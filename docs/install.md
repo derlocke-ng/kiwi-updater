@@ -232,7 +232,7 @@ sudo dnf install git curl openssh-clients polkit python3-gobject libadwaita gtk4
 **Debian 13, Ubuntu 24.04 and 26.04:**
 
 ```bash
-sudo apt install git curl openssh-client pkexec python3-gi gir1.2-adw-1 gir1.2-gtk-4.0
+sudo apt install git curl openssh-client pkexec python3-gi python3-gi-cairo gir1.2-adw-1 gir1.2-gtk-4.0
 ```
 
 **Debian 12, Ubuntu 22.04** (no Kiwi Apps; their libadwaita is too old):

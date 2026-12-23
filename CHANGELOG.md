@@ -16,6 +16,9 @@ look at, and would not have been good to use with many apps.
   the search chooses this, or another order, at any time.
 - Install on a card asks in a dialog; on an app's page it asks in place as
   before.
+- On Ubuntu 24.04 an app's page showed no installer and no README. Fixed.
+- The packages for Debian and Ubuntu in the install guide now include
+  `python3-gi-cairo`; without it the progress kiwi stayed empty.
 - Many apps no longer make the window slow: 300 apps are shown in about half a
   second.
 

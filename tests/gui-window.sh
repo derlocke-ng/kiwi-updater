@@ -236,6 +236,10 @@ def go(app):
     for width, n in ((1040, 3), (1270, 4), (760, 2)):
         win.set_default_size(width, 740); spin(most=0.6)
         check("%d pixels: %d cards beside each other" % (width, n), across() == n, across())
+    st = Gtk.Settings.get_default(); font = st.get_property("gtk-font-name")
+    win.set_default_size(1040, 740); st.set_property("gtk-font-name", "Sans 14"); spin(most=0.8)
+    check("a large font: still 3 beside each other", across() == 3, across())
+    st.set_property("gtk-font-name", font); spin(most=0.4)
     win.sort_drop.set_selected(0); win.FIRST = 1; win._apps_key = None; win._fill_apps(); spin(most=0.4)
     heads = [c for c in kids(win.groups) if isinstance(c, Gtk.Button)]
     check("a heading for each category", [c.get_tooltip_text() for c in heads] == ["Show Desktop", "Show Files", "Show Network", "Show Security"], len(heads))

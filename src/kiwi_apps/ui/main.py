@@ -622,32 +622,25 @@ def tile(app, big=False, scale=1, small=False):
     return box
 
 
-class Cell(Gtk.Widget):
-    """Holds a card and reports its minimum width as its natural width. The
-    grid decides from the natural width how many cards fit beside each other,
-    and that of a card is its longest text: one long description, and there
-    was one card per line at any window size."""
-    __gtype_name__ = "KiwiCell"
+class CardLayout(Gtk.LayoutManager):
+    """Lays out the one child of a card, and reports its minimum width as its
+    natural width. The grid decides from the natural width how many cards fit
+    beside each other, and that of a card is its longest text: one long
+    description, and there was one card per line at any window size.
 
-    def __init__(self, inner):
-        super().__init__()
-        inner.set_parent(self)
+    A layout, not a widget of its own: an older PyGObject (Ubuntu 24.04) does
+    not let a widget written in Python release its child, and crashes."""
+    __gtype_name__ = "KiwiCardLayout"
 
-    def do_get_request_mode(self):
+    def do_get_request_mode(self, _widget):
         return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH      # the description wraps
 
-    def do_measure(self, orientation, for_size):
-        mn, nat, mb, nb = self.get_first_child().measure(orientation, for_size)
+    def do_measure(self, widget, orientation, for_size):
+        mn, nat, mb, nb = widget.get_first_child().measure(orientation, for_size)
         return mn, mn if orientation == Gtk.Orientation.HORIZONTAL else nat, mb, nb
 
-    def do_size_allocate(self, width, height, baseline):
-        self.get_first_child().allocate(width, height, baseline, None)
-
-    def do_dispose(self):
-        child = self.get_first_child()
-        if child is not None:
-            child.unparent()
-        Gtk.Widget.do_dispose(self)
+    def do_allocate(self, widget, width, height, baseline):
+        widget.get_first_child().allocate(width, height, baseline, None)
 
 
 def run_listing(kiwi, flag, run=subprocess.run):
@@ -1468,7 +1461,7 @@ class AppPage(Gtk.Box):
         view = Gtk.TextView(buffer=buf, editable=False, monospace=True,
                             top_margin=8, bottom_margin=8,
                             left_margin=8, right_margin=8)
-        view.set_wrap_mode(Pango.WrapMode.NONE)
+        view.set_wrap_mode(Gtk.WrapMode.NONE)
         scroll = Gtk.ScrolledWindow(child=view)
         scroll.set_size_request(-1, 280)
         expander.add_row(scroll)
@@ -1788,7 +1781,7 @@ class DoctorDialog(Adw.Dialog):
         view = Gtk.TextView(buffer=self.buf, editable=False, monospace=True,
                             top_margin=10, bottom_margin=10,
                             left_margin=10, right_margin=10)
-        view.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         scroll = Gtk.ScrolledWindow(child=view, vexpand=True)
 
         self.banner = Adw.StatusPage(
@@ -2358,13 +2351,17 @@ class Window(Adw.ApplicationWindow):
         for b in (self.open_button(a) if a["status"] in ("installed", "update-available") else None, act,
                   self.more_button(a, True)):
             if b is not None:
+                if isinstance(b, Gtk.Button):
+                    b.set_can_shrink(True)      # a wide font shortens the text, and does not widen the card
                 foot.append(b)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=self.CARD_WIDTH - 28,
                       margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
         for part in (head, desc, foot):
             box.append(part)
-        card = Gtk.FlowBoxChild(child=Cell(box))
+        cell = Adw.Bin(child=box)
+        cell.set_layout_manager(CardLayout())
+        card = Gtk.FlowBoxChild(child=cell)
         for css in ("card", "activatable", "kiwi-card"):
             card.add_css_class(css)
         card.key, card.host = name, host
@@ -2468,7 +2465,8 @@ class Window(Adw.ApplicationWindow):
     # ── what is on the right ─────────────────────────────────────────────
     def _show(self, widget, page=None):
         self.page = page
-        self.content.set_child(widget)
+        if self.content.get_child() is not widget:
+            self.content.set_child(widget)
         self.split.set_show_content(True)
         self._select()
         self._show_back()

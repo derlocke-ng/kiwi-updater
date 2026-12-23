@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.0 — unreleased
+## 3.6.0 — 2026-12-23
 
 **Kiwi Apps: the apps are cards again.** 3.5.0's one long list was not good to
 look at, and would not have been good to use with many apps.

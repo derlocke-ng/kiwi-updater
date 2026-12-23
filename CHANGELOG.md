@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.1 — unreleased
+## 3.6.1 — 2026-12-23
 
 - Kiwi Apps: a page with few apps stretched their cards over the height of the
   window. Every card now has the same size and place on every page, however

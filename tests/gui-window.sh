@@ -94,12 +94,20 @@ def check(name, cond, got=""):
 
 
 def spin(until=lambda: False, most=8.0):
-    """Run the window's own loop; the longest time it stood still."""
-    end, last, worst = time.time() + most, time.time(), 0.0
-    while time.time() < end and not until():
-        GLib.MainContext.default().iteration(False)
-        time.sleep(0.005)
+    """Let the window run; the longest time it stood still. In a real loop:
+    stepping through the events by hand kept GTK 4.14 (Ubuntu 24.04) in an
+    animation now and then, and what a thread had loaded was never shown."""
+    loop, end, last, worst = GLib.MainLoop(), time.time() + most, time.time(), 0.0
+
+    def tick():
+        nonlocal last, worst
         now = time.time(); worst = max(worst, now - last); last = now
+        if now >= end or until():
+            loop.quit()
+            return False
+        return True
+    GLib.timeout_add(5, tick)
+    loop.run()
     return worst
 
 
@@ -240,6 +248,24 @@ def go(app):
     win.set_default_size(1040, 740); st.set_property("gtk-font-name", "Sans 14"); spin(most=0.8)
     check("a large font: still 3 beside each other", across() == 3, across())
     st.set_property("gtk-font-name", font); spin(most=0.4)
+    # every card has the same size and the grid starts at the top, however few there are and however large the window
+    def sizes():
+        return {(c.get_width(), c.get_height()) for c in win.cards.values()}
+
+    def same(a, b):         # a row's last pixel goes to one of its cards
+        both = a | b
+        return len({h for _w, h in both}) == 1 and max(w for w, _h in both) - min(w for w, _h in both) <= 1
+    for width, height in ((1040, 740), (1270, 800), (760, 800)):
+        win.set_default_size(width, height); win.show_view("all:"); spin(most=0.6)
+        full, seen = sizes(), {}
+        first = next(iter(win.cards.values())).compute_bounds(win.apps_view)[1]
+        place = (first.get_x(), first.get_y())
+        for view, n in (("cat:files", 1), ("cat:security", 2), ("installed:", 4)):
+            win.show_view(view); spin(most=0.4)
+            first = next(iter(win.cards.values())).compute_bounds(win.apps_view)[1]
+            seen[view] = (len(win.cards) == n, same(sizes(), full), (first.get_x(), first.get_y()) == place, sizes())
+        check("%dx%d: one, two or four cards are as large as many, and in the same place" % (width, height), all(x[:3] == (True, True, True) for x in seen.values()), (full, seen))
+    win.show_view("all:")
     win.sort_drop.set_selected(0); win.FIRST = 1; win._apps_key = None; win._fill_apps(); spin(most=0.4)
     heads = [c for c in kids(win.groups) if isinstance(c, Gtk.Button)]
     check("a heading for each category", [c.get_tooltip_text() for c in heads] == ["Show Desktop", "Show Files", "Show Network", "Show Security"], len(heads))

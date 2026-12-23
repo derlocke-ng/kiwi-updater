@@ -2,7 +2,7 @@
 NAME=kiwi-updater
 TITLE=Kiwi Apps
 DESCRIPTION=Install and update open-source apps from git catalogs (CLI + GTK4 GUI)
-VERSION=3.6.0
+VERSION=3.6.1
 COMPONENTS=cli gui
 CATEGORY=System
 # from kiwi-icons (svg/classic/kiwi-updater.svg); install.sh installs the same

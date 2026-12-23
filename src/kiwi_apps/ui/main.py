@@ -59,7 +59,7 @@ from ..kit.settings import Store  # noqa: E402
 # (icon, output pane). They are in ~/.config/kiwi-updater/settings.json.
 # kiwi's settings (auto-deps) stay with kiwi, read and written through
 # `kiwi config`.
-DEFAULTS = {"refresh_minutes": 0, "sort": "state"}
+DEFAULTS = {"refresh_minutes": 0, "sort": "auto"}
 
 # Adw.ActionRow titles and subtitles, and Adw.PreferencesGroup descriptions,
 # are Pango markup by default. Every one of these strings comes out of an app's
@@ -205,6 +205,8 @@ CSS = b"""
 .kiwi-tint { background: alpha(@accent_bg_color, .28); color: @accent_color; font-weight: 700; }
 .kiwi-hit { background: alpha(@accent_bg_color, .16); box-shadow: inset 3px 0 @accent_color; }
 .kiwi-line { padding: 8px 14px; }
+.kiwi-heading { padding: 6px 8px; margin-top: 8px; }
+flowboxchild.kiwi-card { border-radius: 14px; padding: 0; }
 .kiwi-review { margin: 0 14px 14px 14px; padding: 14px; border-radius: 10px;
                background: @window_bg_color; border: 1px solid alpha(@window_fg_color, .16); }
 .kiwi-review.top { margin: 0; background: alpha(@window_fg_color, .05); }
@@ -555,7 +557,7 @@ def icon_texture(path, px, scale=1):
     except OSError:
         return None
     t = _tex_cache.get(key)
-    if t is None:
+    if t is None and key not in _tex_cache:
         try:
             pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, px * scale, px * scale, True)
             fmt = (Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha()
@@ -563,7 +565,7 @@ def icon_texture(path, px, scale=1):
             t = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt,
                                       pb.read_pixel_bytes(), pb.get_rowstride())
         except (GLib.Error, TypeError, ValueError):
-            return None
+            t = None            # no loader for SVG, say: remembered too, trying takes as long as loading
         _tex_cache[key] = t
     return t
 
@@ -618,6 +620,34 @@ def tile(app, big=False, scale=1, small=False):
     box.set_valign(Gtk.Align.CENTER)
     box.set_hexpand(False)
     return box
+
+
+class Cell(Gtk.Widget):
+    """Holds a card and reports its minimum width as its natural width. The
+    grid decides from the natural width how many cards fit beside each other,
+    and that of a card is its longest text: one long description, and there
+    was one card per line at any window size."""
+    __gtype_name__ = "KiwiCell"
+
+    def __init__(self, inner):
+        super().__init__()
+        inner.set_parent(self)
+
+    def do_get_request_mode(self):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH      # the description wraps
+
+    def do_measure(self, orientation, for_size):
+        mn, nat, mb, nb = self.get_first_child().measure(orientation, for_size)
+        return mn, mn if orientation == Gtk.Orientation.HORIZONTAL else nat, mb, nb
+
+    def do_size_allocate(self, width, height, baseline):
+        self.get_first_child().allocate(width, height, baseline, None)
+
+    def do_dispose(self):
+        child = self.get_first_child()
+        if child is not None:
+            child.unparent()
+        Gtk.Widget.do_dispose(self)
 
 
 def run_listing(kiwi, flag, run=subprocess.run):
@@ -1983,10 +2013,10 @@ class Window(Adw.ApplicationWindow):
 
         self.store = Gio.ListStore(item_type=App)
         self._names = {}         # app name -> App, of the last listing
+        self._addons = {}        # app name -> its add-ons
         self._asking = set()     # apps whose root dialog is being prepared
         self._skipped = set()    # updates the user unticked
         self.view = "all:"       # what is chosen on the left: all:, installed:, updates:, activity: or cat:<name>
-        self.asking = ""         # the app in the list whose question is open
         self._launchers = {}     # app name -> the desktop entry that opens it
         self._last_check = 0     # when every source was last asked
         self.page = None         # the app's page that is open over the list
@@ -2134,7 +2164,11 @@ class Window(Adw.ApplicationWindow):
             i += 1
 
     # ── right: the apps ──────────────────────────────────────────────────
-    SORTS = (("state", "Updates First"), ("name", "By Name"), ("category", "By Category"))
+    SORTS = (("category", "By Category"), ("state", "Updates First"), ("name", "By Name"))
+    MANY = 24           # from so many apps on, the order is by category unless one was chosen
+    FIRST = 6           # so many apps of a category are on the start page; its heading leads to the rest
+
+    CARD_WIDTH, GRID_WIDTH = 240, 1240      # three beside each other in a new window, four in a large one
 
     def _build_apps(self):
         self.search = Gtk.SearchEntry(placeholder_text="Find apps or add-ons", hexpand=True)
@@ -2165,9 +2199,9 @@ class Window(Adw.ApplicationWindow):
         self.none_btn.connect("clicked", lambda *_: self.search.set_text("") if self.search.get_text()
                               else self.open_sources())
         self.none.append(self.none_btn)
-        self.groups = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.groups = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self._apps_key = None
-        self.app_rows = {}          # what the list shows: name -> its row
+        self.cards = {}             # what is shown: name -> its card
 
         fixed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                         margin_top=18, margin_bottom=10, margin_start=20, margin_end=20)
@@ -2177,17 +2211,27 @@ class Window(Adw.ApplicationWindow):
         scrolled.append(self.groups)
         scrolled.append(self.none)
         self.apps_view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.apps_view.append(Adw.Clamp(child=fixed, maximum_size=960, tightening_threshold=800))
+        self.apps_view.append(Adw.Clamp(child=fixed, maximum_size=self.GRID_WIDTH, tightening_threshold=self.GRID_WIDTH))
         self.apps_scroll = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True,
-            child=Adw.Clamp(child=scrolled, maximum_size=960, tightening_threshold=800))
+            child=Adw.Clamp(child=scrolled, maximum_size=self.GRID_WIDTH, tightening_threshold=self.GRID_WIDTH))
         self.apps_view.append(self.apps_scroll)
 
     def _on_sort(self, *_):
-        self.sort = self.SORTS[self.sort_drop.get_selected()][0]
+        chosen = self.SORTS[self.sort_drop.get_selected()][0]
+        if chosen == self.sort:         # _auto_sort moved it
+            return
+        self.sort = chosen
         self.settings.set("sort", self.sort)
         self._to_top()
         self._fill_apps()
+
+    def _auto_sort(self):
+        """Nobody chose an order: a few apps are one grid, many are grouped."""
+        if self.settings["sort"] not in dict(self.SORTS):
+            many = sum(self.host_of(a) is None for a in self._all()) > self.MANY
+            self.sort = "category" if many else "state"
+            self.sort_drop.set_selected([v for v, _t in self.SORTS].index(self.sort))
 
     def _on_search(self):
         """A search looks through all apps, whatever was chosen on the left."""
@@ -2198,13 +2242,11 @@ class Window(Adw.ApplicationWindow):
         self._fill_apps()
 
     def _to_top(self):
-        """Another list than before: from its start, with no question open."""
-        if self.asking:
-            self._ask(self.asking)
+        """Something else than before: from its start."""
         self.apps_scroll.get_vadjustment().set_value(0)
 
     def _listing(self):
-        """What the list shows: [(section, app, the app an add-on is for)]."""
+        """What is shown: [(heading, app, the app an add-on is for)]."""
         term = self.search.get_text()
         cat = self.view[4:] if self.view.startswith("cat:") else None
         apps = [a for a in self._all() if self.host_of(a) is None and a.matches(term)
@@ -2213,27 +2255,24 @@ class Window(Adw.ApplicationWindow):
         if not words(term) and cat is None:     # an add-on is on its app's page, but its update is news here
             host = {a["name"]: self.host_of(a) for a in self._updates() if self.host_of(a) is not None}
             apps = sorted(apps + [self._names[n] for n in host], key=self._order)
-        if self.sort == "category":
-            apps.sort(key=lambda a: category_label(a["category"]).casefold())
-        elif self.sort == "state":
-            apps.sort(key=lambda a: (a["status"] != "update-available", not a.is_installed))
+        if self.sort != "name":
+            apps.sort(key=lambda a: (category_label(a["category"]).casefold() if self.sort == "category" else "",
+                                     a["status"] != "update-available", not a.is_installed))
 
         def section(a):
-            if self.sort == "category":
-                return category_label(a["category"])
-            if self.sort == "name":
-                return ""
-            return "Update Available" if a["status"] == "update-available" else \
-                "Installed" if a.is_installed else "Not Installed"
+            return category_label(a["category"]) if self.sort == "category" and cat is None else ""
         found = [(section(a), a, host.get(a["name"])) for a in apps]
         if not words(term):
             return found
         adds = [("Add-ons", a, self.host_of(a)) for a in self._all() if self.host_of(a) is not None and a.matches(term)]
+        if adds:
+            found = [(s or "Apps", a, h) for s, a, h in found]
         # the add-on somebody typed the name of comes first
         exact = any(words(a.title) == words(term) for _s, a, _h in adds)
         return adds + found if exact else found + adds
 
     def _fill_apps(self):
+        self._auto_sort()
         items = self._listing()
         # built again only when it would look different
         key = (self.narrow, self.sort,
@@ -2242,18 +2281,27 @@ class Window(Adw.ApplicationWindow):
             self._apps_key = key
             while (c := self.groups.get_first_child()) is not None:
                 self.groups.remove(c)
-            self.app_rows, rows, last = {}, None, None
+            self.cards, grid, last = {}, None, None
+            start = self.view == "all:" and not words(self.search.get_text())      # the start page: a few of each
+            count = {}
+            for section, _a, _h in items:
+                count[section] = count.get(section, 0) + 1
             for section, a, host in items:
                 if section != last:
-                    last = section
+                    last, shown = section, 0
                     if section:
-                        self.groups.append(label(section, "kiwi-section"))
-                    rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-                    rows.add_css_class("boxed-list")
-                    rows.connect("row-activated", lambda _l, r: self._open_row(r))
-                    self.groups.append(rows)
-                row = self.app_rows[a["name"]] = self._list_row(a, host)
-                rows.append(row)
+                        self.groups.append(self._heading(section, a.category, count[section]) if start else
+                                           label(section, "kiwi-section"))
+                    grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                                       min_children_per_line=1, max_children_per_line=4,
+                                       row_spacing=12, column_spacing=12)
+                    grid.connect("child-activated", lambda _g, c: self._open_card(c))
+                    self.groups.append(grid)
+                shown += 1
+                if start and section and shown > self.FIRST:
+                    continue
+                card = self.cards[a["name"]] = self._card(a, host)
+                grid.append(card)
         term = words(self.search.get_text())
         self.apps_title.set_label("Results" if term else
                                   next((t for _s, k, t, _n in self._side_key or () if k == self.view), "All Apps"))
@@ -2266,75 +2314,95 @@ class Window(Adw.ApplicationWindow):
         self.none_btn.set_label("Clear Search" if term else "Add a Source")
         self.none_btn.set_visible(bool(term) or bool(self._last_check and not self._names))
 
-    def _list_row(self, a, host):
+    def _heading(self, title, category, n):
+        """A category on the start page: a click shows all of it."""
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        line.append(Gtk.Image(icon_name=ui_icon(*CATEGORY_ICON.get(category, FALLBACK_ICON)), pixel_size=18))
+        line.append(label(title, "kiwi-head"))
+        line.append(Gtk.Box(hexpand=True))
+        if n > self.FIRST:
+            line.append(label("Show All %d" % n, "kiwi-sub"))
+        line.append(Gtk.Image(icon_name=ui_icon("go-next-symbolic", "go-next")))
+        btn = Gtk.Button(child=line, tooltip_text="Show %s" % title)
+        btn.add_css_class("flat")
+        btn.add_css_class("kiwi-heading")
+        btn.connect("clicked", lambda *_: self.show_view("cat:" + category))
+        return btn
+
+    def _card(self, a, host):
         """One app: what it is, its version, and everything to do with it."""
-        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        line.add_css_class("kiwi-line")
-        line.append(tile(a, small=True, scale=self.get_scale_factor()))
+        name, new = a["name"], a["status"] == "update-available" and a["tref"].removeprefix("v")
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        head.append(tile(a, scale=self.get_scale_factor()))
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
-        text.append(label(a.title, "kiwi-name", ellipsize=Pango.EllipsizeMode.END))
+        title = label(a.title, "kiwi-name", ellipsize=Pango.EllipsizeMode.END)
+        title.set_tooltip_text(a.title)
+        text.append(title)
+        ver = a["ver"] if a["ver"] != "-" else ""
         more = len(self.addons_of(a))
-        text.append(label("For %s" % host.title if host is not None else
-                          ("%d add-on%s · " % (more, "" if more == 1 else "s") if more else "") + a["desc"],
-                          "kiwi-sub", ellipsize=Pango.EllipsizeMode.END))
-        line.append(text)
-        new = a["status"] == "update-available" and a["tref"].removeprefix("v")
-        if not self.narrow:
-            if a["pinned"]:
-                line.append(pill("PINNED", "warn", "Stays at %s" % a["pinned"]))
-            ver = a["ver"] if a["ver"] != "-" else ""
-            line.append(label("%s → %s" % (ver, new) if new else ver, "kiwi-new" if new else "kiwi-sub",
-                              valign=Gtk.Align.CENTER))
-        act = self.action_button(a, "suggested-action" if new else "kiwi-tint", on_install=lambda: self._ask(a["name"]))
-        # a narrow window has room for one button; Open is in the menu too
-        for b in (None if self.narrow and act is not None else self.open_button(a), act, self.more_button(a, True)):
+        under = " · ".join(x for x in ("%s → %s" % (ver, new) if new else ver,
+                                       "%d add-on%s" % (more, "" if more == 1 else "s") if more else "") if x)
+        text.append(label(under, "kiwi-new" if new else "kiwi-sub", ellipsize=Pango.EllipsizeMode.END))
+        head.append(text)
+
+        desc = label("For %s" % host.title if host is not None else a["desc"], "kiwi-sub", wrap=True,
+                     ellipsize=Pango.EllipsizeMode.END, lines=2, vexpand=True, valign=Gtk.Align.START)
+        foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        if a["pinned"]:
+            foot.append(pill("Pinned", "warn", "Stays at %s" % a["pinned"]))
+        elif a["status"] == "installed":
+            foot.append(pill("Installed", "ok"))
+        foot.append(Gtk.Box(hexpand=True))
+        act = self.action_button(a, "suggested-action" if new else "kiwi-tint", on_install=lambda: self._ask(name))
+        # "Check Again" and "Finish Install" need the room; Open is in the menu too
+        for b in (self.open_button(a) if a["status"] in ("installed", "update-available") else None, act,
+                  self.more_button(a, True)):
             if b is not None:
-                line.append(b)
-        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        col.append(line)
-        row = Gtk.ListBoxRow(child=col, activatable=True)
-        row.key, row.app, row.host, row.question = a["name"], a, host, None
-        self._row_question(row)
-        return row
+                foot.append(b)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=self.CARD_WIDTH - 28,
+                      margin_top=14, margin_bottom=14, margin_start=14, margin_end=14)
+        for part in (head, desc, foot):
+            box.append(part)
+        card = Gtk.FlowBoxChild(child=Cell(box))
+        for css in ("card", "activatable", "kiwi-card"):
+            card.add_css_class(css)
+        card.key, card.host = name, host
+        return card
+
+    def _question_text(self, a):
+        """Before an app is installed or removed: (removing, the question,
+        from whom and which version and for whom, what else to know)."""
+        host = self.host_of(a)
+        removing = a["status"] in ("installed", "unreachable", "update-available")
+        q = "%s %s%s?" % ("Remove" if removing else "Install", a.title,
+                          "" if host is None else " %s %s" % ("from" if removing else "for", host.title))
+        facts = " · ".join(x for x in (publisher(a["url"]), a["ver"] if a["ver"] != "-" else "",
+                                       scope_text(a.scope_list)) if x)
+        return removing, q, facts, ("Its own settings stay." if removing else "Installs %s first." % host.title
+                                    if host is not None and not host.is_installed else "")
 
     def _ask(self, name):
-        """Open or close the question in an app's row; one at a time."""
-        before, self.asking = self.asking, "" if self.asking == name else name
-        for n in {before, self.asking} - {""}:
-            if n in self.app_rows:
-                self._row_question(self.app_rows[n])
-
-    def _row_question(self, row):
-        if row.question is not None:
-            row.get_child().remove(row.question)
-            row.question = None
-        if self.asking == row.key:
-            row.question = self.question(row.app, lambda: self._ask(row.key))
-            row.get_child().append(row.question)
-            # once it has its place
-            GLib.idle_add(self._scroll_to, row.question, priority=GLib.PRIORITY_LOW)
-
-    def _scroll_to(self, box):
-        """The last app in sight was asked about, and the question opened
-        below the edge of the window."""
-        ok, at = box.compute_bounds(self.apps_scroll) if box.get_mapped() else (False, None)
-        below = at.get_y() + at.get_height() + 14 - self.apps_scroll.get_height() if ok else 0
-        if below > 0:
-            adj = self.apps_scroll.get_vadjustment()
-            adj.set_value(adj.get_value() + below)
-        return False
+        """Install, asked from a card."""
+        a = self._names[name]
+        _removing, q, facts, note = self._question_text(a)
+        dlg = Adw.AlertDialog(heading=q, body="\n\n".join(x for x in (facts, note or a["desc"]) if x))
+        for key, text in (("cancel", "Cancel"), ("details", "Details"), ("install", "Install")):
+            dlg.add_response(key, text)
+        dlg.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("install")
+        dlg.set_close_response("cancel")
+        dlg.connect("response", lambda _d, r: self.open_app(name) if r == "details" else
+                    self.run_action("install", [name], confirmed=True) if r == "install" else None)
+        dlg.present(self)
 
     def question(self, a, close, top=False):
         """Install or remove, asked where the button was. What installs as root
         is asked by the window's root dialog, once, so not here as well."""
-        host = self.host_of(a)
-        removing = a["status"] in ("installed", "unreachable", "update-available")
+        removing, q, facts, note = self._question_text(a)
         verb = "Remove" if removing else "Install"
-        q = "%s %s%s?" % (verb, a.title, "" if host is None else " %s %s" % ("from" if removing else "for", host.title))
-        facts = " · ".join(x for x in (publisher(a["url"]), a["ver"] if a["ver"] != "-" else "",
-                                       scope_text(a.scope_list)) if x)
-        note = ("Its own settings stay." if removing else
-                "Installs %s first." % host.title if host is not None and not host.is_installed else a["desc"] if not top else "")
+        if not note and not top:
+            note = a["desc"]
 
         def go():
             close()
@@ -2380,16 +2448,16 @@ class Window(Adw.ApplicationWindow):
         btn.insert_action_group("row", group)
         return btn
 
-    def _open_row(self, row):
-        if row.host is not None:
-            self.open_app(row.host["name"], hit=row.key)
+    def _open_card(self, card):
+        if card.host is not None:
+            self.open_app(card.host["name"], hit=card.key)
         else:
-            self.open_app(row.key)
+            self.open_app(card.key)
 
     def _open_first(self):
         """Enter in the search opens the first result."""
-        if words(self.search.get_text()) and self.app_rows:
-            self._open_row(next(iter(self.app_rows.values())))
+        if words(self.search.get_text()) and self.cards:
+            self._open_card(next(iter(self.cards.values())))
 
     def _focus_search(self):
         if self.page is not None or self.view in ("updates:", "activity:"):
@@ -2462,8 +2530,11 @@ class Window(Adw.ApplicationWindow):
             name = self.page.app["name"]
             widget = {"updates:": self.updates_stack, "activity:": self.activity_stack}.get(self.view, self.apps_view)
             self._show(widget)
-            if widget is self.apps_view and name in self.app_rows:
-                self.app_rows[name].grab_focus()        # the arrow keys go on from here
+            if widget is self.apps_view and name in self.cards:
+                view = self.apps_scroll.get_child()
+                view.set_scroll_to_focus(False)         # what was in sight stays
+                self.cards[name].grab_focus()           # the arrow keys go on from here
+                view.set_scroll_to_focus(True)
         elif self.split.get_collapsed():
             self.split.set_show_content(False)
 
@@ -2693,7 +2764,7 @@ class Window(Adw.ApplicationWindow):
         return self._names.get(app["host"]) if app["host"] != app["name"] else None
 
     def addons_of(self, app):
-        return [a for a in self._all() if a["host"] == app["name"] and a is not app]
+        return self._addons.get(app["name"], [])
 
     def open_sources(self):
         dlg = PreferencesDialog(self)
@@ -2748,7 +2819,8 @@ class Window(Adw.ApplicationWindow):
             for _line, d in rows:           # decoded here, off the main thread
                 own = app_icon_file(d)
                 if own:
-                    icon_texture(own, 34, scale)
+                    for px in (34, 46):     # as tile() asks for them, in a row and on a card
+                        icon_texture(own, px, scale)
             return rows, {}, err
 
         def worker():
@@ -2830,6 +2902,10 @@ class Window(Adw.ApplicationWindow):
                     b.set_sensitive(True)
                     b.add_css_class(b.kiwi_css)
         self._names = {a["name"]: a for a in self._all()}
+        self._addons = {}
+        for a in self._all():
+            if a["host"] and a["host"] != a["name"]:
+                self._addons.setdefault(a["host"], []).append(a)
         entries = Gio.AppInfo.get_all()         # once, not once per app
         found = ((a["name"], app_launcher(a, a["desktop_id"], entries)) for a in self._all())
         self._launchers = {n: info for n, info in found if info is not None}

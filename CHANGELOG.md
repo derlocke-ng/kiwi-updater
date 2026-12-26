@@ -3,6 +3,15 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.2 — unreleased
+
+- On a new machine, the first `kiwi install` of an app with a root part
+  installed only your half and said "root does not list this source". The Kiwi
+  catalog was registered for root, but root had not fetched it yet, and kiwi
+  took that for "not listed". The same happened with an app added to a catalog
+  after root's last sync. kiwi now asks for the password, and root fetches the
+  catalog and installs. What root accepts has not changed.
+
 ## 3.6.1 — 2026-12-23
 
 - Kiwi Apps: a page with few apps stretched their cards over the height of the

@@ -2714,6 +2714,27 @@ t_CP1() { # both scopes from a signed copy on this machine, without a network (a
 }
 
 
+t_RC1() { # a catalog registered for root that root has not fetched, or not since the app was added (kill switch session, 2026-12-26)
+    local r=() u=https://kiwi.test c=/var/lib/kiwi-updater/catalogs
+    asks() { : > $ESC; ku install "$1" > /tmp/kt-rc1.log 2>&1; grep -qE "install.* $1( |\$)" $ESC && echo asks || echo gives-up; }
+    knows() { ku list --porcelain 2>/dev/null | awk -F'\t' -v n="$1" '$1==n{print $17}'; }
+    mkapp a rc1 "user system"; mkapp a rc1b "user system"; mkapp a rc1own "user system"; mkapp b rc1n "user system"; mkapp a rc1n "user system"
+    mkcat c rc1cat $u/a/rc1.git; mkcat c rc1mine $u/a/rc1own.git
+    mkdir -p /etc/kiwi-updater; printf '# %s\n%s\n' "$u/c/rc1mine.git" "$u/c/rc1cat.git" > /etc/kiwi-updater/catalogs.list; rootkiwi
+    # as the bootstrap leaves it: in root's list, never fetched
+    ku sync >/dev/null 2>&1; r+=("fresh=$(asks rc1)" "listed=$(knows rc1)"); [[ -e $c/rc1cat ]] && r+=("NOT-FRESH")
+    kr install rc1 >/dev/null 2>&1; [[ -f /var/lib/kiwi-updater/repos/rc1/.kiwi-installed ]] && r+=("root=installs") || r+=("root=REFUSES")
+    # fetched, and the app was added to the catalog since
+    ( cd /tmp/kt-cat-c-rc1cat && printf '%s\n' $u/a/rc1b.git $u/a/rc1n.git >> apps.list && git commit -qam more && git push -q $GITROOT/c/rc1cat.git HEAD )
+    r+=("new-app=$(asks rc1b)")
+    # a catalog only you added, and a name root's own list gives to another repository: still no password
+    ku catalog add $u/c/rc1mine.git >/dev/null 2>&1; r+=("yours=$(asks rc1own)")
+    echo $u/b/rc1n.git > /etc/kiwi-updater/apps.list; echo $u/a/rc1n.git >> $TH/.config/kiwi-updater/apps.list; chown $T $TH/.config/kiwi-updater/apps.list
+    r+=("other-repo=$(asks rc1n)")
+    f() { [[ "${r[*]}" == "fresh=asks listed=1 root=installs new-app=asks yours=gives-up other-repo=gives-up" ]]; }
+    check RC1 "${r[*]}" f
+}
+
 t_SR1() { # a local catalog root does not own is not root's (review "2026-12-20", 1)
     local r=() rc; mkapp a sr1 system; mkcat c sr1cat $GITROOT/a/sr1.git
     kr catalog add $GITROOT/c/sr1cat.git >/dev/null 2>&1; rc=$?
@@ -2835,7 +2856,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 SR1 SR2 SR3 SR4 SR5 KA1 KA2; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.2 — unreleased
+## 3.6.2 — 2026-12-26
 
 - On a new machine, the first `kiwi install` of an app with a root part
   installed only your half and said "root does not list this source". The Kiwi

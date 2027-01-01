@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.3 — unreleased
+## 3.6.3 — 2027-01-01
 
 - When a firewall, a VPN or a kill switch kept kiwi from every app's source,
   no updates arrived, security fixes included, and each background run still

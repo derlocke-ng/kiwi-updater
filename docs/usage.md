@@ -236,7 +236,9 @@ for everything, so whatever it shows, `kiwi` can do from a terminal.
 ## Background updates
 
 The install enables one user timer, `kiwi-updater.timer`. It runs
-`kiwi update --all` 10 minutes after boot and then every 6 hours, as you.
+`kiwi update --all` as you: 10 to 25 minutes after you log in, and within
+15 minutes after 0:00, 6:00, 12:00 and 18:00. If the computer was asleep at
+that time, the run comes when it wakes up.
 
 - User parts are updated directly.
 - Root parts — including kiwi's own root-owned copy — are updated through the
@@ -247,9 +249,9 @@ The install enables one user timer, `kiwi-updater.timer`. It runs
   `kiwi update`.
 
 There is no root timer, unless you chose timer mode: then root has
-`kiwi-updater-root.timer`, which updates the root parts every six hours, and
-your timer updates the user part of an app after it. See
-[Install](install.md).
+`kiwi-updater-root.timer`, which updates the root parts shortly after boot and
+then every six hours, half an hour before your timer. Your timer updates the
+user part of an app after it. See [Install](install.md).
 
 A run that reaches none of your apps' sources is normal when the computer is
 offline, and is not reported as a failure. When no source has answered for
@@ -257,6 +259,10 @@ offline, and is not reported as a failure. When no source has answered for
 kill switch may block the way. From then on `kiwi-updater.service` shows as
 failed, a notification says so once a day, and `kiwi doctor` names the date
 since when. This ends with the first run that reaches a source.
+
+`kiwi doctor` also says when kiwi last looked for updates. It reports a
+problem when that was 3 days ago or more, and when the timer is switched on
+but has no next run. Kiwi Apps shows the days on its Updates page.
 
 Root's helper is called on every run, also when nothing looks new from your
 side. Root decides by its own lists, and this run refreshes its copies of the

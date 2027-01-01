@@ -10,7 +10,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.6.3
+KIWI_VERSION=3.6.4
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -2714,11 +2714,23 @@ outage_since() { # -> the time of the first run that reached nothing, once it is
     (( 10#$runs >= OUTAGE_RUNS && now - 10#$since >= OUTAGE_DAYS * 86400 )) || return 1
     printf '%s\n' "$((10#$since))"
 }
+last_looked() { # -> when an update last looked at everything; fails when not known
+    local t
+    read -r t 2>/dev/null < "$USER_DATA_DIR/looked" || return 1
+    [[ $t =~ ^[0-9]{1,12}$ ]] && (( 10#$t <= $(date +%s) )) || return 1
+    printf '%s\n' "$((10#$t))"
+}
 note_outage() { # after an update of everything; fails while there is an outage
     local f="$USER_DATA_DIR/unreached" since="" runs="" told="" now day
     (( DRY_RUN )) && return 0
-    if any_source_answered; then rm -f "$f"; return 0; fi
-    [[ " ${TALLY[*]:-} " == *" unchecked "* ]] && (( ALL_MODE )) || return 0
+    if any_source_answered || [[ " ${TALLY[*]:-} " != *" unchecked "* ]]; then
+        # when everything was last looked at, for `kiwi doctor` and Kiwi Apps:
+        # a timer that does not run has nobody else to say so
+        (( ALL_MODE )) && { date +%s > "$USER_DATA_DIR/looked"; } 2>/dev/null
+        any_source_answered && rm -f "$f"
+        return 0
+    fi
+    (( ALL_MODE )) || return 0
     now="$(date +%s)"
     read -r since runs told 2>/dev/null < "$f" || true
     # unreadable, or from a clock that was ahead: count from now
@@ -4430,7 +4442,7 @@ $(root_skew_advice "$have")"
     done < <(catalog_urls)
 
     info "background updates"
-    local out_at out_day
+    local out_at="" out_day
     if [[ $SIDE -ne 0 ]] && out_at="$(outage_since)"; then
         printf -v out_day '%(%F)T' "$out_at"
         _bad "no source of any installed app has answered an update since $out_day, so no updates arrive.
@@ -4441,7 +4453,23 @@ $(root_skew_advice "$have")"
     else
         if [[ $SIDE -ne 0 ]]; then
             if [[ "$(systemctl --user is-enabled kiwi-updater.timer 2>/dev/null || true)" == enabled ]]; then
-                _good "user timer is enabled"
+                # enabled is not running: a timer may stand there with no next run
+                local sub lk="" lkd="" days=0
+                sub="$(systemctl --user show kiwi-updater.timer -p SubState --value 2>/dev/null || true)"
+                if lk="$(last_looked)"; then
+                    printf -v lkd '%(%F %H:%M)T' "$lk"; days=$(( ($(date +%s) - lk) / 86400 ))
+                fi
+                case "$sub" in
+                    elapsed|dead|failed)
+                        _bad "the user update timer is enabled, but no next run is planned${lkd:+ (last looked for updates: $lkd)}.
+  systemctl --user restart kiwi-updater.timer" ;;
+                    *)  if (( days >= OUTAGE_DAYS )) && [[ -z $out_at ]]; then
+                            _bad "kiwi last looked for updates $days days ago ($lkd).
+  If this computer was off until now, the next run comes by itself. Otherwise: kiwi update"
+                        else
+                            _good "user timer is enabled${lkd:+; last looked for updates: $lkd}"
+                        fi ;;
+                esac
             elif [[ -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/kiwi-updater.timer" && ! -e "$USER_DATA_DIR/timer-wanted" &&
                     "$(systemctl --user is-enabled kiwi-updater.timer 2>/dev/null || true)" == disabled ]]; then
                 _note "the user update timer is switched off, so nothing is updated in the background

@@ -264,6 +264,18 @@ w = FakeWin()
 Win._check_listed(w, [], {}, None)
 check("a listing that worked and is empty still empties the window", w.populated == [[]])
 
+day, noon = 86400, 1798801200
+check("background updates: days without a run are said", "5 days ago" in main.not_looked_text(noon - 5 * day, True, noon))
+check("background updates: not within three days, not when switched off, not when unknown",
+      not any((main.not_looked_text(noon - 2 * day, True, noon), main.not_looked_text(noon - 5 * day, False, noon), main.not_looked_text(0, True, noon))))
+check("background updates: a timer with no next run says what to do", "no next run" in main.timer_text("enabled", noon, 0, True, True)
+      and "no next run" not in main.timer_text("enabled", noon, 0, True) and "no next run" not in main.timer_text("disabled", noon, 0, True))
+looked = os.path.join(tempfile.mkdtemp(), "looked")
+check("last look: no file", main.last_looked(looked) == 0)
+for text, want in (("%d\n" % noon, noon), ("rubbish", 0), ("", 0), ("%d" % (noon + day), 0), ("-5", 0)):
+    with open(looked, "w") as f:
+        f.write(text)
+    check("last look: %r" % text, main.last_looked(looked, noon + 5) == want)
 check("banner: nothing unreachable -> up to date", main.hero_idle_text(0) == "Everything is up to date")
 check("banner: unreachable apps are not 'up to date'", "could not be checked" in main.hero_idle_text(2))
 check("banner: not 'up to date' while the remotes are being asked", "Checking" in main.hero_idle_text(0, True))

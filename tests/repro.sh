@@ -2871,6 +2871,33 @@ t_OU1() { # no source answers for days: that is said, and no password is asked f
     check OU1 "${r[*]}" f
 }
 
+t_TM1() { # a timer without a next run: not made, woken by an update, and said (kiwi-server session, 2027-01-01)
+    local r=() o t u=$TH/.config/systemd/user d=$TH/.local/share/kiwi-updater src=/opt/kt-tm1-src log=/tmp/kt-tm1.log
+    # the cause, seen in a VM: a remembered last run and a time counted from it
+    for t in kiwi-updater kiwi-updater-root; do
+        o="$(grep -E '^[A-Z][A-Za-z]+=' $W/data/systemd/$t.timer)"
+        grep -q '^OnCalendar=' <<<"$o" && ! grep -qE '^(Persistent=[ty1]|OnUnit)' <<<"$o" && r+=("always-a-next") || r+=("$t=CAN-STOP")
+    done
+    rm -rf $src; cp -r $W $src; chmod -R a+rX $src; : > $log; chmod 666 $log
+    sd() { printf '#!/bin/sh\necho "$*" >> %s\ncase "$*" in *is-enabled*) echo enabled ;; *SubState*) echo %s ;; esac\n' $log "$1" > $STUBS/systemctl; chmod 755 $STUBS/systemctl; }
+    inst() { : > $log; runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin bash $src/install.sh "$1" --cli-only </dev/null >/dev/null 2>&1; grep -q 'restart kiwi-updater.timer' $log && echo restarted || echo left; }
+    sd waiting; inst install >/dev/null; [[ -e $u/kiwi-updater.timer ]] || r+=("NOT-INSTALLED")
+    r+=("running=$(inst update)"); sd elapsed; r+=("standing=$(inst update)")
+    dr() { ku doctor 2>&1 | grep -cE "$1"; }
+    r+=("doctor-standing=$(dr 'no next run is planned')"); sd waiting; r+=("doctor-running=$(dr 'ok .*user timer is enabled')")
+    # when everything was last looked at: by an update of everything that reached something
+    mkapp a tm1a user; ulist $GITROOT/a/tm1a.git; ku install tm1a >/dev/null 2>&1; rm -f $d/looked
+    ku update tm1a >/dev/null 2>&1; [[ -e $d/looked ]] && r+=("one=NOTED") || r+=("one=no")
+    mv $GITROOT/a/tm1a.git /tmp/kt-tm1a; ku update --all >/dev/null 2>&1; [[ -e $d/looked ]] && r+=("offline=NOTED") || r+=("offline=no")
+    mv /tmp/kt-tm1a $GITROOT/a/tm1a.git; ku update --all >/dev/null 2>&1; [[ $(cat $d/looked 2>/dev/null) =~ ^[0-9]+$ ]] && r+=("all=noted") || r+=("all=NO")
+    r+=("today=$(dr 'last looked for updates [0-9]+ days ago')")
+    echo $(( $(date +%s) - 5 * 86400 )) > $d/looked; r+=("five-days=$(dr 'last looked for updates 5 days ago')")
+    echo 'a[$(touch /tmp/kt-tm1-ran)]' > $d/looked; ku doctor >/dev/null 2>&1; [[ -e /tmp/kt-tm1-ran ]] && r+=("junk=RAN") || r+=("junk=ignored")
+    stub_systemctl 0; rm -rf $src
+    f() { [[ "${r[*]}" == "always-a-next always-a-next running=left standing=restarted doctor-standing=1 doctor-running=1 one=no offline=no all=noted today=0 five-days=1 junk=ignored" ]]; }
+    check TM1 "${r[*]}" f
+}
+
 t_KA2() { # root without a terminal and without a desktop: sudo that needs no password, else a word about it
     local r=() o; mkapp a ka2 system; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/ka2.git > /etc/kiwi-updater/apps.list; rootkiwi
     cp $STUBS/sudo /tmp/kt-sudo; printf '#!/bin/sh\n[ "$1" = -n ] || exit 1; shift; [ "$1" = true ] && exit 0; echo "sudo $*" >> %s\n' "$ESC" > $STUBS/sudo
@@ -2888,7 +2915,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

@@ -3,6 +3,18 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.4 — unreleased
+
+- The timer for background updates could stand still until the next boot. When
+  your session's systemd was started again long after the boot, for example
+  by logging out and in, the timer was "active" but had no next run. It now
+  runs some minutes after each login and at fixed hours, every six hours, and
+  always has a next run. Root's timer (timer mode) is made the same way.
+  Installing this update wakes a timer that stands still.
+- `kiwi doctor` says when kiwi last looked for updates, and reports a problem
+  when that was 3 days ago or more, or when the timer has no next run. Kiwi
+  Apps says it on the Updates page and in Preferences.
+
 ## 3.6.3 — 2027-01-01
 
 - When a firewall, a VPN or a kill switch kept kiwi from every app's source,

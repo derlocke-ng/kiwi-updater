@@ -449,7 +449,13 @@ enable_timer() { # was_there(0|1) wanted-file unit [--user]
     if (( was )) && [[ ! -e $wanted ]]; then
         st="$(systemctl ${u[@]+"${u[@]}"} is-enabled "$unit" 2>/dev/null || true)"
         case "$st" in
-            enabled*) systemctl ${u[@]+"${u[@]}"} start "$unit" 2>/dev/null || true ;;
+            enabled*)
+                systemctl ${u[@]+"${u[@]}"} start "$unit" 2>/dev/null || true
+                # one that stands still without a next run (kiwi before 3.6.4)
+                # counts as started, and a new unit file alone does not wake it
+                if [[ "$(systemctl ${u[@]+"${u[@]}"} show "$unit" -p SubState --value 2>/dev/null || true)" == elapsed ]]; then
+                    systemctl ${u[@]+"${u[@]}"} restart "$unit" 2>/dev/null || true
+                fi ;;
             disabled|masked*)
                 say "$unit is switched off and stays off (on again: systemctl ${u[*]:+${u[*]} }enable --now $unit)" ;;
         esac
@@ -644,8 +650,8 @@ from gi.repository import Adw; print("%d.%d" % (Adw.get_major_version(), Adw.get
     # which kiwi doctor rightly flags; they are only ever the user's own
     chmod go-w "$USER_CONF"/*.list "$USER_CONF"/settings 2>/dev/null || true
 
-    # The timer goes LAST. `enable --now` starts it, and with Persistent=true
-    # on a machine up longer than OnBootSec it fires at once — so it used to
+    # The timer goes LAST. `enable --now` starts it, and in a session older
+    # than OnStartupSec it fires at once — so it used to
     # run `kiwi update --all` while this script was still writing the lists
     # it would read. Everything it needs exists by this point.
     # The timer is optional, and this script runs under set -e. `systemctl

@@ -812,11 +812,34 @@ def when_text(then, now=None):
 
 
 TIMER = "kiwi-updater.timer"
+LOOKED_FILE = os.path.join(GLib.get_user_data_dir(), "kiwi-updater", "looked")
+TIMER_ON = os.path.join(GLib.get_user_config_dir(), "systemd", "user", "timers.target.wants", TIMER)
+LOOKED_DAYS = 3         # kiwi's OUTAGE_DAYS
+
+
+def last_looked(path=None, now=None):
+    """When an update last looked at everything, by kiwi's own record; 0 when
+    that is not known. systemd forgets a timer's last run with the session."""
+    try:
+        with open(path or LOOKED_FILE, encoding="ascii") as f:
+            t = int(f.read(32))
+    except (OSError, ValueError):
+        return 0
+    return t if 0 < t <= (time.time() if now is None else now) else 0
+
+
+def not_looked_text(looked, timer_on, now=None):
+    """What the Updates page says when the background updates are switched on
+    and have not run for days. A timer that stands still cannot say it."""
+    days = int(((time.time() if now is None else now) - looked) // 86400)
+    if not (looked and timer_on and days >= LOOKED_DAYS):
+        return ""
+    return "The last update in the background was %d days ago" % days
 
 
 def read_timer(run=subprocess.run):
     """The background updates of this account: (state, last run, next run,
-    did the last one work). state is "enabled", "disabled", or "" where there
+    did the last one work, does the timer stand still). state is "enabled", "disabled", or "" where there
     is no such timer or systemd does not answer; times are 0 when unknown."""
     def ask(*args):
         try:
@@ -827,17 +850,19 @@ def read_timer(run=subprocess.run):
             return ""
     state = ask("show", TIMER, "-p", "UnitFileState", "--value").strip()
     if state not in ("enabled", "disabled"):
-        return "", 0, 0, True
+        return "", 0, 0, True, False
     try:
         t = json.loads(ask("list-timers", "--all", "--output=json", TIMER))[0]
         last, nxt = (int(t.get(k) or 0) / 1000000 for k in ("last", "next"))
     except (ValueError, LookupError, TypeError, AttributeError):    # systemd before 249 has no JSON here
         last, nxt = 0, 0
     result = ask("show", "kiwi-updater.service", "-p", "Result", "--value").strip()
-    return state, last, nxt if state == "enabled" else 0, result in ("", "success")
+    # no next run is also what systemd says while one is running
+    still = state == "enabled" and ask("show", TIMER, "-p", "SubState", "--value").strip() in ("elapsed", "dead", "failed")
+    return state, last or last_looked(), nxt if state == "enabled" else 0, result in ("", "success"), still
 
 
-def timer_text(state, last, nxt, worked):
+def timer_text(state, last, nxt, worked, still=False):
     if not state:
         return "Not available: kiwi's timer is not installed for this account, or systemd did not answer"
     said = []
@@ -845,6 +870,8 @@ def timer_text(state, last, nxt, worked):
         said.append("last run: %s%s" % (when_text(last), "" if worked else ", failed (see Activity)"))
     if state == "enabled" and nxt:
         said.append("next: about %s" % when_text(nxt))
+    elif still:
+        said.append("no next run is planned: switch this off and on again")
     text = " · ".join(said)
     return text[:1].upper() + text[1:] or ("Every 6 hours" if state == "enabled" else "Off")
 
@@ -2641,6 +2668,7 @@ class Window(Adw.ApplicationWindow):
         while (c := self.updates_box.get_first_child()) is not None:
             self.updates_box.remove(c)
         ups = self._updates()
+        behind = not_looked_text(last_looked(), os.path.lexists(TIMER_ON))
         self._skipped &= {a["name"] for a in ups}
         if ups:
             if self.btn_updateall.get_parent() is not None:
@@ -2649,7 +2677,7 @@ class Window(Adw.ApplicationWindow):
             unasked = sum(a["status"] == "unreachable" for a in self._all())
             g.set_description(" · ".join(x for x in (
                 "Checking for updates…" if checking else "Last checked: %s" % when_text(self._last_check) if self._last_check else "",
-                hero_idle_text(unasked) if unasked else "") if x))
+                hero_idle_text(unasked) if unasked else "", behind) if x))
             g.add_css_class("kiwi-group")
             g.set_header_suffix(self.btn_updateall)
             for a in ups:
@@ -2670,7 +2698,8 @@ class Window(Adw.ApplicationWindow):
                 self.updates_box.append(g)
         unasked = sum(a["status"] == "unreachable" for a in self._all())
         self.updates_empty.set_title(hero_idle_text(unasked, checking))
-        self.updates_empty.set_description("Last checked: %s" % when_text(self._last_check) if self._last_check else "")
+        self.updates_empty.set_description(" · ".join(x for x in (
+            "Last checked: %s" % when_text(self._last_check) if self._last_check else "", behind) if x))
         self.updates_stack.set_visible_child_name("list" if self.updates_box.get_first_child() else "empty")
 
     def _update_row(self, app):

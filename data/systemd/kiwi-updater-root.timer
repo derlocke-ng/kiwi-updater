@@ -2,12 +2,12 @@
 Description=Kiwi Updater — periodic update of root halves (timer mode)
 
 [Timer]
-# Earlier than the user timer (10min): root halves move first, user halves
-# follow on the user timer's run.
+# Earlier than the user timer (10min, and every sixth hour): root halves move
+# first, user halves follow on the user timer's run.
+# Fixed hours, not Persistent=true and OnUnitActiveSec=: kiwi-updater.timer says why.
 OnBootSec=5min
-OnUnitActiveSec=6h
+OnCalendar=05/6:30
 RandomizedDelaySec=15min
-Persistent=true
 
 [Install]
 WantedBy=timers.target

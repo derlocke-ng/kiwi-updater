@@ -12,7 +12,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.6.2
+KIWI_VERSION=3.6.3
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -2620,6 +2620,23 @@ tally_line() { # -> one line on stdout, the states that need an answer with thei
     printf '%s\n' "$joined"
 }
 
+# One run that reaches nothing is routine: a laptop is offline. Days of them are
+# not. Behind a firewall or a kill switch that blocks the way to the sources, no
+# update arrives, security fixes included, and every run of the timer ended as
+# a success (kill switch session, 2027-01-01). So kiwi remembers since when no
+# source has answered: "since runs told". After OUTAGE_DAYS and OUTAGE_RUNS (a
+# computer that was switched off for a week has not tried) the run fails, and a
+# notification says so, once a day.
+OUTAGE_DAYS=3
+OUTAGE_RUNS=4
+outage_since() { # -> the time of the first run that reached nothing, once it is an outage
+    local since runs now; now="$(date +%s)"
+    read -r since runs _ 2>/dev/null < "$USER_DATA_DIR/unreached" || return 1
+    [[ $since =~ ^[0-9]{1,12}$ && $runs =~ ^[0-9]{1,6}$ ]] || return 1
+    (( 10#$runs >= OUTAGE_RUNS && now - 10#$since >= OUTAGE_DAYS * 86400 )) || return 1
+    printf '%s\n' "$((10#$since))"
+}
+
 # What was done, for Kiwi Apps' Activity and for anybody who asks later: one
 # line per app, "time verb name result version who reason", tabs between. The
 # timer's runs are in it: until now a failed one was only in the journal.
@@ -2828,7 +2845,11 @@ collect_targets() { # all|names...
         # "nothing to do" is not a failure for --all. The system timer runs
         # `update --all --system` on machines that legitimately have no system
         # apps, and dying there marked the unit failed every six hours.
-        [[ $1 == --all ]] && { log "nothing to do${TALLY[*]:+: $(tally_line)}"; exit 0; }
+        if [[ $1 == --all ]]; then
+            log "nothing to do${TALLY[*]:+: $(tally_line)}"
+            if (( only_installed )) && [[ $SIDE -ne 0 ]]; then note_outage || exit 1; fi
+            exit 0
+        fi
         # named, installed, and deliberately left alone: that is a failure to
         # do what was asked
         (( unlisted )) && exit 1
@@ -2912,8 +2933,12 @@ dispatch_here() { # verb hold   (sets rc in dispatch)
     done
 }
 
+# A source that does not answer does not answer root either, and no password
+# changes that: take those apps out of sys_names, which root is asked for.
+# (sys_names, unreached and rc are dispatch's.)
+
 dispatch() { # verb extra_flag
-    local verb="$1" i had_user=0 sys_names=() rc_pre=${NOT_DONE:-0}
+    local verb="$1" i had_user=0 sys_names=() rc_pre=${NOT_DONE:-0} unreached=0
     for i in "${!T_URL[@]}"; do
         [[ ${T_SCOPE[$i]} == user ]] && had_user=1
         [[ ${T_SCOPE[$i]} == system && $SIDE -ne 0 ]] || continue
@@ -3026,6 +3051,8 @@ dispatch() { # verb extra_flag
         # Ask for exactly the apps that were requested. The wrapper validates
         # each name against the root-owned system list and refuses anything
         # else, so updating one app no longer means updating all of them.
+        # On purpose also when nothing looks new from here: root decides by its
+        # own lists, and this is the run that refreshes root's catalogs.
         info "updating system app(s) without a password: ${sys_names[*]}"
         if pkexec "$sys_wrapper" "${sys_names[@]}" 9>&-; then
             sys_names=()
@@ -3049,9 +3076,10 @@ dispatch() { # verb extra_flag
                 left+=("$nm3")
             done
             sys_names=(${left[@]+"${left[@]}"})
+            drop_unreached
             if [[ ${#sys_names[@]} -gt 0 ]]; then
                 warn "not updated without a password: ${sys_names[*]} — asking for root directly"
-            else
+            elif (( ! unreached )); then
                 info "${c_grn}system apps updated${c_off}"
             fi
         fi
@@ -3079,6 +3107,7 @@ dispatch() { # verb extra_flag
         sys_names=()
     fi
 
+    [[ $verb == update && $SIDE -ne 0 ]] && drop_unreached
     if [[ ${#sys_names[@]} -gt 0 ]]; then
         # Say what root is for before asking for it. "Needs your password" with
         # no reason is how people learn to type it without reading.
@@ -3145,6 +3174,7 @@ dispatch() { # verb extra_flag
     if [[ $verb == update ]] && (( ALL_MODE || ${#TALLY[@]} > 1 )) && (( ! KIWI_SYSTEM || ALL_MODE )); then
         info "$(tally_line)"
     fi
+    if [[ $verb == update && $SIDE -ne 0 ]]; then note_outage || rc=1; fi
     (( had_user )) && sync_app_folder
     [[ $verb == update && $SIDE -ne 0 ]] && note_root_skew
     return $rc
@@ -3757,6 +3787,12 @@ $(root_skew_advice "$have")"
     done < <(catalog_urls)
 
     info "background updates"
+    local out_at out_day
+    if [[ $SIDE -ne 0 ]] && out_at="$(outage_since)"; then
+        printf -v out_day '%(%F)T' "$out_at"
+        _bad "no source of any installed app has answered an update since $out_day, so no updates arrive.
+  Check the network, the VPN, the firewall or the kill switch, then run: kiwi update"
+    fi
     if ! command -v systemctl >/dev/null 2>&1; then
         _note "no systemctl here, so nothing to check"
     else

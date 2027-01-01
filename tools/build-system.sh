@@ -21,7 +21,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # functions root's program does not have
 DROP="notify gui_stack_probe sync_app_folder cmd_search cmd_info cmd_diff cmd_check
 cmd_self_update dry_run_plan usage note_root_skew root_skew_advice root_version
-root_protocol as_root_kiwi"
+root_protocol as_root_kiwi note_outage any_source_answered drop_unreached"
 
 out="$(mktemp)"; trap 'rm -f "$out"' EXIT
 awk -v drop="$DROP" '

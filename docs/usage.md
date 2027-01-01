@@ -251,6 +251,17 @@ There is no root timer, unless you chose timer mode: then root has
 your timer updates the user part of an app after it. See
 [Install](install.md).
 
+A run that reaches none of your apps' sources is normal when the computer is
+offline, and is not reported as a failure. When no source has answered for
+3 days, in at least 4 runs, updates are not arriving: a firewall, a VPN or a
+kill switch may block the way. From then on `kiwi-updater.service` shows as
+failed, a notification says so once a day, and `kiwi doctor` names the date
+since when. This ends with the first run that reaches a source.
+
+Root's helper is called on every run, also when nothing looks new from your
+side. Root decides by its own lists, and this run refreshes its copies of the
+catalogs.
+
 Check it with `systemctl --user status kiwi-updater.timer` or `kiwi doctor`.
 
 Switch it off with `systemctl --user disable --now kiwi-updater.timer`. It
@@ -302,7 +313,9 @@ kiwi also reads these environment variables. Root ignores all of them except
 - `kiwi install` and `kiwi update <app>` exit `1` when an app that was named
   could not be reached, also when others in the same call went through.
   `kiwi update` without names (the timer's call) leaves unreachable apps
-  for the next run and exits `0`.
+  for the next run and exits `0`. It exits `1` when no source of any
+  installed app has answered for 3 days; see
+  [Background updates](#background-updates).
 - `kiwi sync` exits `1` when a catalog or an app's details could not be
   fetched; the cached copies stay in use. `kiwi catalog add` exits `1` when
   the catalog was registered but could not be fetched.

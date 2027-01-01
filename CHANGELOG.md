@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.4 — unreleased
+## 3.6.4 — 2027-01-01
 
 - The timer for background updates could stand still until the next boot. When
   your session's systemd was started again long after the boot, for example

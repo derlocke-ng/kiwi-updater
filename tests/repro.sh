@@ -2839,6 +2839,38 @@ t_KA1() { # what Kiwi Apps shows: titles, add-ons with their app, and what was d
     check KA1 "${r[*]}" f
 }
 
+t_OU1() { # no source answers for days: that is said, and no password is asked for it (kill switch session, 2027-01-01)
+    local r=() rc n o f=$TH/.local/share/kiwi-updater/unreached nl=/tmp/kt-notify.log
+    printf '#!/bin/sh\necho "$*" >> %s\n' "$nl" > $STUBS/notify-send; chmod +x $STUBS/notify-send; : > $nl; chmod 666 $nl
+    tick() { KENV="KIWI_UNATTENDED=1" ku update --all --quiet --notify > /tmp/kt-ou1.log 2>&1; rc=$?; }
+    ago() { sed -i -E "s/^[0-9]+/$(( $(date +%s) - $1 * 86400 ))/" $f; }     # the first run was $1 days ago
+    mkapp a ou1a user; mkapp a ou1b user; ulist $GITROOT/a/ou1a.git $GITROOT/a/ou1b.git
+    ku install ou1a ou1b >/dev/null 2>&1
+    # one of two out of reach is no outage
+    mv $GITROOT/a/ou1a.git /tmp/kt-ou1a; tick; [[ $rc -eq 0 && ! -e $f ]] && r+=("partial=fine") || r+=("partial=rc$rc")
+    # none answers: routine at first, also often, and also for long when only tried once or twice
+    mv $GITROOT/a/ou1b.git /tmp/kt-ou1b; tick; ago 9 2>/dev/null; tick; r+=("seldom-tried=$rc")
+    tick; ago 1 2>/dev/null; tick; tick; r+=("a-day=$rc" "told=$(grep -c . $nl)")
+    ago 4 2>/dev/null; tick; r+=("days=$rc" "told=$(grep -c 'No updates since' $nl)")
+    grep -q 'no source of any installed app has answered since' /tmp/kt-ou1.log && r+=("journal=said") || r+=("journal=silent")
+    tick; r+=("again=$rc" "told=$(grep -c . $nl)")
+    o="$(ku doctor 2>&1)"; grep -q 'no source of any installed app' <<<"$o" && r+=("doctor=says") || r+=("doctor=silent")
+    # what stands in the file is never code or a reason to stop
+    echo 'a[$(touch /tmp/kt-ou1-ran)] 9 9' > $f; tick; [[ $rc -eq 0 && ! -e /tmp/kt-ou1-ran ]] && r+=("junk=ignored") || r+=("junk=rc$rc")
+    mv /tmp/kt-ou1a $GITROOT/a/ou1a.git; tick; [[ $rc -eq 0 && ! -e $f ]] && r+=("back=forgotten") || r+=("back=rc$rc")
+    rm -f $STUBS/notify-send
+    # a root part: no password for a source that does not answer, and still one for an update
+    mkapp a ou1s system; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/ou1s.git > /etc/kiwi-updater/apps.list; rootkiwi
+    kr install ou1s >/dev/null 2>&1; release a ou1s v1.1.0
+    asks() { : > $ESC; ku update "$@" > /tmp/kt-ou1.log 2>&1; rc=$?; grep -q 'update --system' $ESC && echo asks || echo no-password; }
+    r+=("behind=$(asks ou1s)")
+    mv $GITROOT/a/ou1s.git /tmp/kt-ou1s; r+=("away=$(asks ou1s)"); ku update ou1s >/dev/null 2>&1; r+=("by-name=$?")
+    printf '#!/bin/sh\nexit 0\n' > /usr/local/libexec/kiwi-system-update; chmod +x /usr/local/libexec/kiwi-system-update
+    r+=("helper-failed=$(asks ou1s)")
+    f() { [[ "${r[*]}" == "partial=fine seldom-tried=0 a-day=0 told=0 days=1 told=1 journal=said again=1 told=1 doctor=says junk=ignored back=forgotten behind=asks away=no-password by-name=1 helper-failed=no-password" ]]; }
+    check OU1 "${r[*]}" f
+}
+
 t_KA2() { # root without a terminal and without a desktop: sudo that needs no password, else a word about it
     local r=() o; mkapp a ka2 system; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/ka2.git > /etc/kiwi-updater/apps.list; rootkiwi
     cp $STUBS/sudo /tmp/kt-sudo; printf '#!/bin/sh\n[ "$1" = -n ] || exit 1; shift; [ "$1" = true ] && exit 0; echo "sudo $*" >> %s\n' "$ESC" > $STUBS/sudo
@@ -2856,7 +2888,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

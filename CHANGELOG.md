@@ -3,6 +3,17 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.3 — unreleased
+
+- When a firewall, a VPN or a kill switch kept kiwi from every app's source,
+  no updates arrived, security fixes included, and each background run still
+  ended as a success. A single offline run is still no failure. But when no
+  source has answered for 3 days, the background run now fails, a notification
+  says so once a day, and `kiwi doctor` reports it.
+- `kiwi update` asked for your password for an app's root part even when its
+  source did not answer, although root could not update it either. It no longer
+  asks, and says that the source does not answer.
+
 ## 3.6.2 — 2026-12-26
 
 - On a new machine, the first `kiwi install` of an app with a root part

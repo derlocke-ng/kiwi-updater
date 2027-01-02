@@ -3015,7 +3015,7 @@ t_G08() { # root's lock is root's
 t_G10() { # root's own kiwi makes its temporary files where only root can
     local r=() d=/tmp/kt-g10 b=/tmp/kt-g10-bin
     mkapp a g10 user; mkdir -p $d $b; chown $T $d
-    printf '#!/bin/sh\no=$(/usr/bin/mktemp "$@"); echo "$o" >> /tmp/kt-g10.log; echo "$o"\n' > $b/mktemp; chmod 755 $b/mktemp
+    printf '#!/bin/sh\no=$(%s "$@"); echo "$o" >> /tmp/kt-g10.log; echo "$o"\n' "$(command -v mktemp)" > $b/mktemp; chmod 755 $b/mktemp
     env -i HOME=/root USER=root TMPDIR=$d PATH=$b:$STUBS:/usr/bin:/bin bash $K list --no-sync >/dev/null 2>&1 </dev/null
     grep -q "^$d/" /tmp/kt-g10.log && r+=("callers-folder=USED") || r+=("callers-folder=not-used")
     grep -q "^/tmp/kiwi-" /tmp/kt-g10.log && r+=("cache=made") || r+=("cache=NOT-made")
@@ -3142,7 +3142,7 @@ t_G27() { # an installed-marker that could not be written is not put in place
 t_G28() { # what is written has reached the disk before the old one is given up
     local r=() b=/tmp/kt-g28-bin src=/opt/kt-g28 L=/tmp/kt-g28.log
     mkdir -p $b; : > $L; chmod 666 $L
-    printf '#!/bin/sh\nfor a; do case "$a" in -*) ;; *) [ -e "$a" ] && echo "$a" >> %s ;; esac; done\nexec /usr/bin/sync "$@"\n' $L > $b/sync; chmod 755 $b/sync
+    printf '#!/bin/sh\nfor a; do case "$a" in -*) ;; *) [ -e "$a" ] && echo "$a" >> %s ;; esac; done\nexec %s "$@"\n' $L "$(command -v sync)" > $b/sync; chmod 755 $b/sync
     rm -rf $src; cp -r $W $src; chown -R $T $src
     runuser -u $T -- env -i HOME=$TH USER=$T KIWI_GUI=1 PATH=$b:$STUBS:/usr/bin:/bin bash $src/install.sh install </dev/null >/dev/null 2>&1
     grep -q 'bin/kiwi.kiwi-new$' $L && grep -q 'kiwi_apps.kiwi-new/ui/main.py$' $L && r+=("kiwi=flushed") || r+=("kiwi=NOT")
@@ -3166,9 +3166,9 @@ t_G29() { # a catalog root registered too is not silently back after it was remo
 }
 
 t_G30() { # two at once
-    local r=() o a b L=$TH/.local/share/kiwi-updater/lock i bad=0
+    local r=() o a b L=$TH/.local/share/kiwi-updater/lock bad=0
     mkapp a g30 user; mkcat c g30cat $GITROOT/a/g30.git
-    for i in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6; do
         rm -rf $TH/.local/share/kiwi-updater; mkdir -p $TH/.config/kiwi-updater; echo $GITROOT/c/g30cat.git > $TH/.config/kiwi-updater/catalogs.list; chown -R $T $TH/.config
         ku sync >/dev/null 2>&1 & a=$!; ku sync >/dev/null 2>&1 & b=$!
         wait $a || bad=1; wait $b || bad=1

@@ -68,6 +68,7 @@ shellcheck -S warning bin/kiwi bin/kiwi-release install.sh get-kiwi.sh \
 bash tools/kit-check.sh
 python3 -m py_compile gui/kiwi-gui && python3 -m compileall -q src
 bash tests/gui-settings.sh
+bash tests/gui-close.sh
 bash tests/check-version.sh
 ```
 

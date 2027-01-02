@@ -3,6 +3,14 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.6 — unreleased
+
+- **Closing Kiwi Apps while it works** no longer cuts an update or an install
+  off. It and everything queued after it are finished first. If something
+  failed, the window comes back and shows it.
+- Settings and the window's size are not lost when the disk is full, and
+  choosing another icon no longer freezes the window for a moment.
+
 ## 3.6.5 — 2027-01-02
 
 Hardening after a review of the whole program: what was found is checked with

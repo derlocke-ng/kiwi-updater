@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.6 — unreleased
+## 3.6.6 — 2027-01-02
 
 - **Closing Kiwi Apps while it works** no longer cuts an update or an install
   off. It and everything queued after it are finished first. If something

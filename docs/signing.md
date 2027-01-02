@@ -99,7 +99,8 @@ on. If you change keys, your users run `kiwi trust <app>` (and
    - the tree is dirty;
    - the tag exists;
    - the version is not newer than your newest release;
-   - your `tests/check-version.sh` (if you have one) fails.
+   - your `tests/check-version.sh` or `tools/check-version.sh` (if you have one)
+     fails.
 
    It verifies the signature against `.github/allowed_signers` before it
    pushes. The release workflow then checks the same things again on GitHub

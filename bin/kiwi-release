@@ -14,7 +14,7 @@
 #        repo's git config (gpg.format=ssh, user.signingkey, tag.gpgSign).
 # tag:   tags v<VERSION from kiwi.manifest> on HEAD, signed; checks the tree
 #        is clean, the version is new and newer than every release, and
-#        tests/check-version.sh passes if the repo has one; verifies the
+#        tests/ or tools/check-version.sh passes if it has one; verifies the
 #        signature against .github/allowed_signers; pushes with --push.
 #
 # It never reads the private key — git hands it to ssh-keygen — and it never
@@ -183,9 +183,10 @@ cmd_tag() {
                               "$(printf '%s\n%s\n' "$latest" "$version" | by_version | tail -1)" != "$version" ]]; then
         die "$version is not newer than the newest release, $latest"
     fi
-    if [[ -f tests/check-version.sh ]]; then
-        bash tests/check-version.sh || die "tests/check-version.sh failed"
-    fi
+    local f
+    for f in tests/check-version.sh tools/check-version.sh; do      # kiwi-template has it in tools/
+        [[ ! -f $f ]] || bash "$f" || die "$f failed"
+    done
     local up; up="$(git rev-parse -q --verify '@{upstream}' 2>/dev/null || true)"
     [[ -z $up || "$(git rev-parse HEAD)" == "$up" ]] ||
         say "warning: HEAD is not what $(git rev-parse --abbrev-ref '@{upstream}') points at — tagging HEAD anyway"

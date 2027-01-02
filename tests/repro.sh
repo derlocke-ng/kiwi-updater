@@ -3306,13 +3306,28 @@ t_G36() { # a kiwi whose own clone is stuck on a git lock gets out by installing
 }
 
 
+t_G37() { # the app's own version check counts in tests/ and in tools/, for the signing tool and the workflow
+    local r=() d w=/tmp/kt-g37 step
+    step="$(sed -n '/^          for f in tests\/check-version.sh/,/^          done/p' $W/templates/release.yml)"
+    for d in tests tools; do
+        rm -rf $w; mkdir -p $w/$d $w/.github; ( cd $w && git init -q && printf 'NAME=x\nVERSION=1.0.0\n' > kiwi.manifest && echo "t namespaces=\"git\" $(cut -d' ' -f1,2 $KEYA.pub)" > .github/allowed_signers
+          echo 'echo "the README is older" >&2; exit 1' > $d/check-version.sh; git config gpg.format ssh; git config user.signingkey $KEYA; git add -A && git commit -qm x
+          bash $W/bin/kiwi-release tag ) > /tmp/kt-g37.log 2>&1 && r+=("$d=TAGGED") || r+=("$d=$(grep -c "$d/check-version.sh failed" /tmp/kt-g37.log)")
+        r+=("workflow=$(cd $w && bad=0 && eval "$step" 2>/dev/null; echo "$bad")")
+        ( cd $w && echo 'exit 0' > $d/check-version.sh && git commit -qam y && bash $W/bin/kiwi-release tag ) > /dev/null 2>&1 && r+=("fine=tagged") || r+=("fine=REFUSED")
+        r+=("workflow=$(cd $w && bad=0 && eval "$step" 2>/dev/null; echo "$bad")")
+    done
+    f() { [[ -n $step && "${r[*]}" == "tests=1 workflow=1 fine=tagged workflow=0 tools=1 workflow=1 fine=tagged workflow=0" ]]; }
+    check G37 "${r[*]}" f
+}
+
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
          SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1 \
-         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33 G34 G35 G36; do run $t; done
+         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33 G34 G35 G36 G37; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

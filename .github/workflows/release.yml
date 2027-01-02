@@ -110,9 +110,9 @@ jobs:
                   bad=1
               fi
           done
-          if [[ -f tests/check-version.sh ]]; then
-              bash tests/check-version.sh || bad=1
-          fi
+          for f in tests/check-version.sh tools/check-version.sh; do
+              [[ ! -f $f ]] || bash "$f" || bad=1
+          done
           # kiwi installs the highest version tag; a lower one would never
           # reach anybody.
           latest="$(git tag -l | grep -E "$release_re" | grep -vxF "$TAG" | sed 's/^v//' | sort -V | tail -1 || true)"

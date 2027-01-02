@@ -10,7 +10,7 @@
 #   system — listed in /etc/kiwi-updater/apps.list,      repos in /var/lib
 set -euo pipefail
 
-KIWI_VERSION=3.6.4
+KIWI_VERSION=3.6.5
 # What the user side and root's program agree on: the state file's format and
 # the commands the user side sends root. Raised only when one of them changes
 # in a way the other side has to know about; versions may differ freely
@@ -75,7 +75,18 @@ checkout is missing. Set it up with:
 # change asks for a password and nothing of kiwi's runs as root unattended —
 # and "timer" is manual plus a root timer that updates to signed releases only
 # (FIXPLAN-2.10 R3).
-system_mode() { cat /etc/kiwi-updater/mode 2>/dev/null || echo auto; }
+system_mode() {
+    local m=""
+    [[ -e /etc/kiwi-updater/mode ]] || { echo auto; return 0; }
+    read -r m 2>/dev/null < /etc/kiwi-updater/mode || true
+    case "$m" in
+        auto|manual|timer) echo "$m" ;;
+        # cut off: what is installed says it (install.sh's mode_now is the same)
+        *) if [[ -e /usr/local/libexec/kiwi-system-update ]]; then echo auto
+           elif [[ -e /etc/systemd/system/kiwi-updater-root.timer ]]; then echo timer
+           else echo manual; fi ;;
+    esac
+}
 # what the mode means, for people: "auto mode" read like a leftover
 mode_label() {
     case "$(system_mode)" in
@@ -156,7 +167,11 @@ note_root_skew() {
 #   kiwi-state 1
 #   protocol<TAB>1
 #   version<TAB>3.0.0
+#   ends<TAB>yes                      (the last line is "end"; not before 3.6.5)
 #   app<TAB>name<TAB>url<TAB>commit<TAB>version<TAB>release tag<TAB>signer
+#   end
+# A file that was cut off is not used: root's clones answer then, as they do
+# for a root part that writes no such file.
 SYS_STATE=/var/lib/kiwi-updater/state
 declare -A SS_COMMIT=() SS_URL=()
 SS_LOADED=0 SS_HAVE=0
@@ -164,7 +179,7 @@ sys_state_load() {
     (( SS_LOADED )) && return 0
     SS_LOADED=1
     [[ $SIDE -ne 0 && -r $SYS_STATE ]] || return 0
-    local kind a b c _
+    local kind a b c _ ends=0 ended=0 proto=0
     { IFS= read -r kind || true
       [[ $kind == "kiwi-state 1" ]] || return 0
       SS_HAVE=1
@@ -172,9 +187,13 @@ sys_state_load() {
           case "$kind" in
               app) [[ $a =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $c =~ ^[0-9a-f]{40,64}$ ]] || continue
                    SS_COMMIT[$a]="$c"; SS_URL[$a]="$b" ;;
+              protocol) proto=1 ;;
+              ends) ends=1 ;;
+              end)  ended=1 ;;
           esac
       done
     } < "$SYS_STATE"
+    (( proto && ( ended || ! ends ) )) || { SS_HAVE=0; SS_COMMIT=(); SS_URL=(); }
 }
 # Root just ran (the helper, or with a password): what this process read
 # before is the past. Without this an update of several apps judged every
@@ -202,7 +221,7 @@ write_state() { # root only: describe every installed system app
     # markers, without running any installer.
     tmp="$(mktemp "$SYS_DATA_DIR/.state.XXXXXX")" || { state_failed; return 1; }
     {
-        printf 'kiwi-state 1\nprotocol\t%s\nversion\t%s\n' "$KIWI_PROTOCOL" "$KIWI_VERSION"
+        printf 'kiwi-state 1\nends\tyes\nprotocol\t%s\nversion\t%s\n' "$KIWI_PROTOCOL" "$KIWI_VERSION"
         for d in "$SYS_REPOS"/*/; do
             d="${d%/}"; n="${d##*/}"
             [[ -f $d/.kiwi-installed && $n =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
@@ -213,9 +232,10 @@ write_state() { # root only: describe every installed system app
             printf 'app\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$(repo_origin "$d")" "$(marker_sha "$d")" \
                 "$(installed_manifest_get "$d" VERSION "")" "$tag" "$fp"
         done
+        echo end
     # -T: onto a directory of that name, a plain mv would move the file INTO
     # it and report success
-    } > "$tmp" && chmod 644 "$tmp" && mv -fT "$tmp" "$SYS_STATE" || { rm -f "$tmp"; state_failed; return 1; }
+    } > "$tmp" && chmod 644 "$tmp" && durable "$tmp" && mv -fT "$tmp" "$SYS_STATE" || { rm -f "$tmp"; state_failed; return 1; }
 }
 state_failed() {
     warn "could not write $SYS_STATE — what your own kiwi shows about system apps is now out of date."
@@ -228,6 +248,8 @@ state_failed() {
 # where its lists are is not for the environment to say either: with `sudo -E`
 # the caller's XDG_CONFIG_HOME pointed it at lists the caller can write.
 [[ $EUID -ne 0 ]] || unset XDG_CONFIG_HOME XDG_DATA_HOME KIWI_NET_TIMEOUT KIWI_FETCH_JOBS KIWI_DEP_STACK
+# nor is the folder for its temporary files, unless that is root's
+[[ $EUID -ne 0 || -z ${TMPDIR:-} || "$(stat -c %u -- "$TMPDIR" 2>/dev/null)" == 0 ]] || unset TMPDIR
 USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater"
 USER_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kiwi-updater"
 USER_LIST="$USER_CONFIG_DIR/apps.list"
@@ -269,6 +291,14 @@ if [[ $SIDE -eq 0 ]]; then
     # first clone that sync_repo chmods (L2). Installers inherit this too.
     umask 022
 fi
+
+# What kiwi remembers (lists, pins, markers, root's state) is written beside
+# the old file and renamed over it. That is whole when kiwi is stopped; after a
+# power cut it is whole only if the new file had reached the disk before the
+# rename: else the name can point at an empty file.
+durable() { # file...: on the disk now (best effort: an old sync takes no names)
+    sync -- "$@" 2>/dev/null || true
+}
 
 # a number from the environment, or the default — never evaluated as an expression
 env_num() { # value default
@@ -324,7 +354,7 @@ export GIT_ALLOW_PROTOCOL=https:file
 git_net() {
     timeout -k 10 "$NET_TIMEOUT" \
         env GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30 \
-        git "$@"
+        git "$@" 6>&-
 }
 
 # ---------- output ----------------------------------------------------------
@@ -462,9 +492,27 @@ catalog_pin() { # url -> the pin file for this catalog, in this process's scope
     echo "$(signers_dir "$sc")/catalogs/$(dir_name "$1")"
 }
 
+pin_catalog() { # pin-file name "type base64"
+    mkdir -p "$(dirname "$1")"; chmod 755 "$(dirname "$(dirname "$1")")" "$(dirname "$1")" 2>/dev/null
+    printf '%s namespaces="git" %s\n' "catalog-$2" "$3" > "$1.tmp" && chmod 644 "$1.tmp" &&
+        durable "$1.tmp" && mv -f "$1.tmp" "$1" && : > "$1.signed" && chmod 644 "$1.signed"
+}
+
 catalog_trusted() { # dir url current new -> may the catalog move from current to new?
     local dir="$1" url="$2" cur="$3" new="$4" f key name
     name="$(dir_name "$url")"; f="$(catalog_pin "$url")"
+    if [[ -e $f && ! -s $f ]]; then
+        # A pin that was cut off is not "no pin". The commit in use passed the
+        # check when it came in, so its key is the one that was here.
+        if [[ -n $cur ]] && key="$(commit_signer "$dir" "$cur")"; then
+            (( DRY_RUN )) || pin_catalog "$f" "$name" "$key" || return 1
+            warn "catalog $name: its pinned key was lost (an empty file) and is back, from the copy in use"
+        else
+            warn "catalog $name: its pinned key was lost (an empty file) — keeping the cached copy"
+            warn "  (to pin the key of its next signed commit: kiwi catalog trust $name)"
+            return 1
+        fi
+    fi
     [[ -n $cur && $cur == "$new" ]] && return 0
     if [[ -s $f ]]; then
         local active=0; [[ -e $f.signed ]] && active=1
@@ -491,9 +539,7 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
     fi
     # a preview pins nothing (N01); the run that follows it does
     if (( ! DRY_RUN )) && key="$(commit_signer "$dir" "$new")"; then
-        mkdir -p "$(dirname "$f")"; chmod 755 "$(dirname "$(dirname "$f")")" "$(dirname "$f")" 2>/dev/null
-        printf '%s namespaces="git" %s\n' "catalog-$name" "$key" > "$f.tmp" &&
-            chmod 644 "$f.tmp" && mv -f "$f.tmp" "$f" && : > "$f.signed" && chmod 644 "$f.signed"
+        pin_catalog "$f" "$name" "$key"
         info "catalog $name: trusting commits signed by $(key_fp "$key") (its first signed commit)" >&2
     fi
     return 0
@@ -507,6 +553,25 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
 # add` are asked for exactly this and used to report success regardless.
 CATALOGS_STALE=(); CATALOGS_MISSING=()
 sync_catalogs() {
+    # One at a time: the timer and Kiwi Apps in the same clones ran into each
+    # other's git locks, and the second of two first clones failed. Whoever
+    # cannot wait longer goes on without, as before. (Descriptor 6: git_net
+    # closes it, so nothing git leaves running can hold it.)
+    local cdir; cdir="$(catalogs_dir)"
+    if (( ! DRY_RUN )) && mkdir -p "$cdir" 2>/dev/null && own_lock_file "$cdir/.lock" && exec 6<>"$cdir/.lock"; then
+        flock -w 60 6 || true
+        sync_catalogs_now
+        exec 6>&-
+    else sync_catalogs_now; fi
+}
+# A lock root takes is not one anybody else may open: on a file they can read,
+# anybody could take it and keep root waiting.
+own_lock_file() { # file
+    [[ $SIDE -eq 0 ]] || return 0
+    [[ -e $1 ]] || ( umask 077; : >> "$1" ) 2>/dev/null || return 1
+    chmod 600 "$1"
+}
+sync_catalogs_now() {
     local url _ dir cdir cur new; cdir="$(catalogs_dir)"
     CATALOGS_STALE=(); CATALOGS_MISSING=()
     while read -r url _; do
@@ -563,6 +628,15 @@ catalog_follow() { # dir url: this catalog as just synced; go where it says it w
     [[ -n $to && "$(norm_url "$to")" != "$(norm_url "$url")" ]] || return 0
     entry_ok "$to" "" || { warn "catalog $(dir_name "$url") says it moved to an address kiwi cannot use: '$to'"; return 0; }
     name="$(dir_name "$url")"; nname="$(dir_name "$to")"; f="$(catalog_pin "$url")"
+    # a name is a folder and a key here, and another catalog's are not free to take
+    local other; while read -r other _; do
+        [[ -n ${other:-} && "$(norm_url "$other")" != "$(norm_url "$url")" && "$(dir_name "$other")" == "$nname" ]] || continue
+        if [[ "$(norm_url "$other")" != "$(norm_url "$to")" ]] ||
+           { [[ -s "$(catalog_pin "$to")" ]] && ! same_pin "$f" "$(catalog_pin "$to")"; }; then
+            warn "catalog $name says it moved to $to, but another catalog called $nname is in use here ($other) — staying with $url"
+            return 0
+        fi
+    done < <(catalog_urls)
     if [[ ! -s $f || ! -e $f.signed ]] || ! command -v ssh-keygen >/dev/null 2>&1; then
         warn "catalog $name says it moved to $to, but its commits are not checked against a key here, so kiwi does not follow."
         warn "  To change by hand: kiwi catalog remove $url ; kiwi catalog add $to"
@@ -590,6 +664,10 @@ catalog_follow() { # dir url: this catalog as just synced; go where it says it w
     info "catalog $name has moved: $url -> $to (signed by the same key)" >&2
 }
 
+same_pin() { # pin-file pin-file -> the same key (the first field only names it)
+    [[ -s $1 && -s $2 && "$(cut -d' ' -f3- "$1")" == "$(cut -d' ' -f3- "$2")" ]]
+}
+
 list_move() { # file old_url new_url: the entry keeps its options and its place
     [[ -f $1 ]] && list_has "$1" "$2" || return 0
     if list_has "$1" "$3"; then list_drop "$1" "$2"; return; fi
@@ -598,9 +676,10 @@ list_move() { # file old_url new_url: the entry keeps its options and its place
     while IFS= read -r line || [[ -n $line ]]; do
         read -r u rest <<<"$line" || true
         if [[ -n ${u:-} && $u != \#* && "$(norm_url "$u")" == "$want" ]]; then line="$3${rest:+ $rest}"; fi
-        printf '%s\n' "$line"
+        printf '%s\n' "$line" || { rm -f "$tmp"; return 1; }
     done < "$1" > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$1" "$tmp" 2>/dev/null || true
+    durable "$tmp"
     mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 
@@ -656,12 +735,13 @@ adopt_renames() {
     (( work )) || return 0
     local lf; if [[ $SIDE -eq 0 ]]; then lf="$SYS_DATA_DIR/lock"; else lf="$USER_DATA_DIR/lock"; fi
     (
-        exec 8<>"$lf" && flock -n 8 || exit 0          # an install is running: next time
+        own_lock_file "$lf" && exec 8<>"$lf" && flock -n 8 || exit 0          # an install is running: next time
         for d in "$base"/.moved-*/; do
             [[ -d $d ]] || continue
             d="${d%/}"; n="${d##*/.moved-}"
             if [[ -f $base/$n/.kiwi-installed ]]; then rm -rf "$d"
-            else rm -rf "${base:?}/$n"; mv -T "$d" "$base/$n"; fi
+            # its files may be the new release's: the next update runs an installer
+            else rm -rf "${base:?}/$n"; mv -T "$d" "$base/$n" && : > "$base/$n/.kiwi-repair"; fi
         done
         for d in "$base"/*/; do
             d="${d%/}"; n="${d##*/}"
@@ -670,7 +750,10 @@ adopt_renames() {
             nn="$(dir_name "$to")"
             [[ $nn != "$n" && ! -f $base/$nn/.kiwi-installed ]] || continue
             rm -rf "${base:?}/$nn"                         # at most a clone made for browsing
-            [[ ! -s $sd/$n || -s $sd/$nn ]] || cp -p "$sd/$n" "$sd/$nn"
+            # Its own key, or none, goes with it. One left from an app that had
+            # the new name before says nothing about this one.
+            if [[ -e $sd/$n ]]; then cp -pf "$sd/$n" "$sd/$nn" || continue
+            else rm -f "$sd/$nn" || continue; fi
             mv -T "$d" "$base/$nn" && info "$n goes on as $nn; the next update installs it" >&2
         done
     )
@@ -684,7 +767,7 @@ move_one() { # scope url opts
     local scope="$1" url="$2" opts="$3" name dir old before cur sha="" tref="" t work bak staged base
     dir="$(scope_dir "$scope" "$url")"; base="$(repos_dir "$scope")"; name="$(dir_name "$url")"
     old="$(repo_origin "$dir")"; before="$(marker_sha "$dir")"
-    if [[ ! -s "$(signers_dir "$scope")/$name" ]] && { (( ALL_MODE )) || signed_only "$scope"; }; then
+    if [[ ! -e "$(signers_dir "$scope")/$name" ]] && { (( ALL_MODE )) || signed_only "$scope"; }; then
         warn "$name has moved to $url. Its releases were not signed, so kiwi cannot tell"
         warn "  that this is the same project, and does not follow by itself. If you know it is: kiwi update $name"
         tally "$url" held; return 0
@@ -715,7 +798,8 @@ move_one() { # scope url opts
     rm -rf "$bak"
     mv -T "$dir" "$bak" && mv -T "$work" "$dir" || {
         [[ -d $dir ]] || mv -T "$bak" "$dir"; rm -rf "$work"; RUN_GUI=""; tally "$url" failed; return 1; }
-    if run_installer "$scope" "$dir" update && record_installed "$dir" "$name" "" "$sha"; then
+    local ran=0
+    if run_installer "$scope" "$dir" update && ran=1 && record_installed "$dir" "$name" "" "$sha"; then
         rm -rf "$bak"; RUN_GUI=""
         list_move "$(list_file "$scope")" "$old" "$url"
         info "${c_grn}$name updated${c_off} to $(manifest_get "$dir" VERSION "?"), from its new address $url"
@@ -724,6 +808,7 @@ move_one() { # scope url opts
     fi
     warn "$name: the update from its new address failed — going back to the installed release"
     rm -rf "$dir"; mv -T "$bak" "$dir"
+    (( ! ran )) || staged=no          # it did not fail: the new files are in place
     after_failed_update "$scope" "$dir" "$name" "$before" "$staged"; RUN_GUI=""
     tally "$url" failed
     return 1
@@ -751,8 +836,26 @@ meta_dir() { [[ $SIDE -eq 0 ]] && echo "$SYS_REPOS" || echo "$USER_REPOS"; }
 # middle, a catalog entry without options read back as opts=<the catalog's
 # path> and source="" — so from 1.7.1 every catalog app carried its catalog's
 # file name as its "options", and anything keyed on the source saw nothing.
+# Only for what is installed from the old address: there its key decides
+# whether the new one is followed (move_one). For an app that is not installed
+# there is no key, and a catalog does not decide what an address in your list,
+# root's or another catalog's means.
+declare -A MV_HERE=()
+moves_here() { # which old addresses is something installed from?
+    MV_HERE=()
+    (( ${#MV[@]} )) || return 0
+    local d u n
+    for d in "$(meta_dir)"/*/; do
+        [[ -f ${d}.kiwi-installed ]] || continue
+        u="$(clone_origin "${d%/}")"; [[ -z $u ]] || MV_HERE[$(norm_url "$u")]=1
+    done
+    [[ $SIDE -ne 0 ]] || return 0
+    sys_state_load
+    for n in ${SS_URL[@]+"${!SS_URL[@]}"}; do [[ -z ${SS_URL[$n]} ]] || MV_HERE[$(norm_url "${SS_URL[$n]}")]=1; done
+}
 entry_out() { # source url opts: one entry, under the address the app has now
-    local to="${MV[$(norm_url "$2")]:-}"
+    local to="" k; k="$(norm_url "$2")"
+    [[ -z ${MV_HERE[$k]:-} ]] || to="${MV[$k]:-}"
     # options are printed (pins, refs), and a catalog is somebody else's file
     set -- "$1" "$2" "${3//[[:cntrl:]]/}"
     # a version or branch somebody chose is one of the old repository
@@ -763,7 +866,7 @@ entry_out() { # source url opts: one entry, under the address the app has now
     fi
 }
 app_entries_raw() {
-    moves_load
+    moves_load; moves_here
     local f url opts c lists=("$USER_LIST" "$SYS_LIST")
     # as root there is no user scope: never resolve an app name from a list the
     # calling user could write
@@ -948,8 +1051,12 @@ sync_meta() { # url opts -> repo dir on stdout
         # app's entire history. These clones exist to read a manifest. The one
         # that gets installed from is deepened again in sync_repo, because a
         # specific commit — an older tag, a pin — has to be reachable.
-        git_net clone --quiet --depth 1 -- "$url" "$dir" 2>/dev/null ||
-            git_net clone --quiet -- "$url" "$dir" 2>/dev/null || return 1
+        # made beside it and renamed: two listings at once both wanted it
+        local new; new="$(mktemp -d "${dir%/*}/.new.XXXXXX")" || return 1
+        git_net clone --quiet --depth 1 -- "$url" "$new/c" 2>/dev/null ||
+            git_net clone --quiet -- "$url" "$new/c" 2>/dev/null || { rm -rf "$new"; return 1; }
+        mv -T "$new/c" "$dir" 2>/dev/null || [[ -d $dir/.git ]] || { rm -rf "$new"; return 1; }
+        rm -rf "$new"
     elif (( ! DRY_RUN )) && origin_differs "$dir" "$url" && [[ ! -f "$dir/.kiwi-installed" ]]; then
         # nothing was installed from this clone, so it is only a cache: point
         # it at the URL the list actually names
@@ -982,12 +1089,12 @@ meta_to_target() { # dir url opts   (a clone nothing is installed from)
         local lf; if [[ $SIDE -eq 0 ]]; then lf="$SYS_DATA_DIR/lock"; else lf="$USER_DATA_DIR/lock"; fi
         mkdir -p "${lf%/*}" 2>/dev/null || return 0
         (
-            exec 8<>"$lf" || exit 0
+            own_lock_file "$lf" && exec 8<>"$lf" || exit 0
             flock -s -n 8 || exit 0
             [[ -f "$1/.kiwi-installed" ]] && exit 0
             # and one listing at a time per clone: two at once ran into each
             # other's index.lock
-            exec 7>"$1/.git/kiwi-refresh.lock" && flock -w 30 7 || exit 0
+            own_lock_file "$1/.git/kiwi-refresh.lock" && exec 7>"$1/.git/kiwi-refresh.lock" && flock -w 30 7 || exit 0
             checkout_target "$1" "$sha" "$ref" 8>&- || {
                 git_net -C "$1" fetch --quiet --tags origin 2>/dev/null 8>&-
                 checkout_target "$1" "$sha" "$ref" 8>&-; } ||
@@ -1210,7 +1317,9 @@ manifest_at() { # repo sha key default -> that key of the manifest in that commi
 scope_state() { # scope url row_opts row_sha
     local sha; sha="$(scope_target_sha "$1" "$2" "${3:-}" "$4")"
     [[ -n $sha ]] || { echo unknown; return 0; }
-    if [[ "$(marker_sha "$(scope_dir "$1" "$2")")" == "$sha" ]]; then echo current; else echo behind; fi
+    # one that needs repair is not done, whatever its record says
+    if [[ "$(marker_sha "$(scope_dir "$1" "$2")")" == "$sha" && ! -e "$(scope_dir "$1" "$2")/.kiwi-repair" ]]
+    then echo current; else echo behind; fi
 }
 
 # which installed scopes of this app are not sitting on their own target
@@ -1337,9 +1446,10 @@ list_drop() { # file url -> rewrite without that entry, atomically
     while IFS= read -r line || [[ -n $line ]]; do
         read -r u _ <<<"$line" || true
         [[ -n ${u:-} && $u != \#* && "$(norm_url "$u")" == "$want" ]] && continue
-        printf '%s\n' "$line"
+        printf '%s\n' "$line" || { rm -f "$tmp"; return 1; }
     done < "$1" > "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$1" "$tmp" 2>/dev/null || true
+    durable "$tmp"
     mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 
@@ -1364,13 +1474,14 @@ list_set_opt() { # file url key value
                 newopts+="${newopts:+ }$kv"
             done
             [[ -n $val ]] && newopts+="${newopts:+ }$key=$val"
-            printf '%s%s\n' "$u" "${newopts:+ $newopts}"
+            printf '%s%s\n' "$u" "${newopts:+ $newopts}" || { rm -f "$tmp"; return 1; }
         else
-            printf '%s\n' "$line"
+            printf '%s\n' "$line" || { rm -f "$tmp"; return 1; }
         fi
-    done < "$f" > "$tmp"
-    (( found )) || [[ -z $val ]] || printf '%s %s=%s\n' "$url" "$key" "$val" >> "$tmp"
+    done < "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+    (( found )) || [[ -z $val ]] || printf '%s %s=%s\n' "$url" "$key" "$val" >> "$tmp" || { rm -f "$tmp"; return 1; }
     chmod --reference="$f" "$tmp" 2>/dev/null || true
+    durable "$tmp"
     mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
 }
 
@@ -1512,6 +1623,8 @@ after_failed_update() { # scope dir name recorded_sha [INSTALLER_STAGED of the r
     back_to_recorded "$dir" "$before"
     [[ "$(local_head "$dir")" == "$before" ]] || { mark_repair "$dir" "$name"; return 0; }
     [[ $staged == yes ]] && return 0
+    # before, not after: if this is cut off too, the next update has to know
+    : > "$dir/.kiwi-repair" 2>/dev/null || true
     info "$name: putting the files of the installed release back"
     if run_installer "$scope" "$dir" update; then
         rm -f "$dir/.kiwi-repair"
@@ -1594,7 +1707,7 @@ write_marker() { # repo_dir [commit]
     g="$(effective_gui "$1")"
     h="${2:-$(local_head "$1")}"
     printf '%s\ngui=%s\n' "$h" "$g" > "$1/.kiwi-installed.tmp" &&
-        chmod 644 "$1/.kiwi-installed.tmp" &&
+        chmod 644 "$1/.kiwi-installed.tmp" && durable "$1/.kiwi-installed.tmp" &&
         mv -f "$1/.kiwi-installed.tmp" "$1/.kiwi-installed"
 }
 
@@ -1825,6 +1938,7 @@ acquire_lock() { # scope
     local lock dir me
     if [[ $1 == system ]]; then dir="$SYS_DATA_DIR"; else dir="$USER_DATA_DIR"; fi
     mkdir -p "$dir"; lock="$dir/lock"
+    [[ $1 != system ]] || own_lock_file "$lock" || true
     me="$(hostname 2>/dev/null || echo unknown)"
 
     # fd 9 is inherited by every child unless it is closed explicitly, so each
@@ -1951,7 +2065,9 @@ cmd_config() { # [key [value]]   (--system: root's settings)
         2) [[ $1 == auto-deps ]] || die "unknown setting: $1 (known: auto-deps)"
            [[ $2 == ask || $2 == yes || $2 == no ]] || die "auto-deps is ask, yes or no"
            mkdir -p "$(dirname "$f")"; touch "$f"
-           { grep -v '^auto-deps=' "$f" 2>/dev/null || true; echo "auto-deps=$2"; } > "$f.tmp" && mv -f "$f.tmp" "$f"
+           local tmp; tmp="$(mktemp "$f.XXXXXX")" || die "cannot write in ${f%/*}"
+           { grep -v '^auto-deps=' "$f" 2>/dev/null || (( $? == 1 )); } > "$tmp" && echo "auto-deps=$2" >> "$tmp" &&
+               durable "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; die "could not write $f — it is as it was"; }
            chmod 644 "$f"
            info "auto-deps=$2 in $f" ;;
         *) die "usage: kiwi config [auto-deps [ask|yes|no]] [--system]" ;;
@@ -2030,7 +2146,8 @@ dep_packages() { # repo_dir "cmd …" -> "pkg …" for this machine (empty if un
         done
     fi
     # package names are handed to the package manager: names only, nothing else
-    for p in ${out[@]+"${out[@]}"}; do [[ $p =~ ^[A-Za-z0-9][A-Za-z0-9.+_:@-]*$ ]] || return 0; done
+    # (no "-" at the end: to apt, "name-" means remove that package)
+    for p in ${out[@]+"${out[@]}"}; do [[ $p =~ ^[A-Za-z0-9]([A-Za-z0-9.+_:@-]*[A-Za-z0-9.+_])?$ ]] || return 0; done
     (( unknown )) && [[ -z $v ]] && return 0       # partial answers help nobody
     # Only what is not installed yet. A manifest's list covers all of DEPENDS,
     # so one missing word offered the whole list, also when every package in
@@ -2531,7 +2648,7 @@ pin_signer() { # scope name "type base64" why
     local d; d="$(signers_dir "$1")"
     mkdir -p "$d"; chmod 755 "$d"
     printf '%s namespaces="git" %s\n' "$2" "$3" > "$d/$2.tmp" &&
-        chmod 644 "$d/$2.tmp" && mv -f "$d/$2.tmp" "$d/$2"
+        chmod 644 "$d/$2.tmp" && durable "$d/$2.tmp" && mv -f "$d/$2.tmp" "$d/$2"
     # >&2: this runs inside sync_repo, whose stdout is the clone's path
     info "$2: trusting releases signed by $(key_fp "$3") ($4)" >&2
 }
@@ -2566,6 +2683,18 @@ release_trusted() { # scope dir url tref sha opts -> may this scope check out <s
        [[ -n "$(entry_opt "$opts" ref "")" || -n "$(entry_opt "$opts" branch "")" ]]; then
         log "${c_dim}$name: following the ref your list pins ($tref) — not verified${c_off}" >&2
         return 0
+    fi
+    if [[ -e $f && ! -s $f ]]; then
+        # A pin that was cut off is not "no pin". The key of the installed
+        # release is the one that was here; without one, somebody has to say.
+        cur="$(release_tags_at "$dir" "$(marker_sha "$dir")" | tail -1)"
+        if [[ -n $cur ]] && command -v ssh-keygen >/dev/null 2>&1 && ckey="$(tag_signer "$dir" "$cur")"; then
+            pin_signer "$scope" "$name" "$ckey" "its pin was lost; the key of the installed $cur"
+        else
+            warn "$name: the key kiwi pinned for it was lost (an empty file), and the installed release does not name it — refusing"
+            warn "  To pin the key of the next release: $(trust_cmd "$scope" "$name"), then: kiwi update $name"
+            return 1
+        fi
     fi
     if [[ ! $tref =~ $re ]] || [[ "$(git -C "$dir" cat-file -t "refs/tags/$tref" 2>/dev/null)" != tag ]] ||
        [[ "$(git -C "$dir" rev-parse -q --verify "refs/tags/$tref^{commit}" 2>/dev/null)" != "$sha" ]]; then
@@ -2641,7 +2770,7 @@ cmd_trust() { # [--system] <app>: forget the pinned key; the next authenticated 
     IFS=$'\t' read -r url _ <<<"$line"
     local f; f="$(signers_dir "$scope")/$(dir_name "$url")"
     [[ -f $f ]] || { info "$1: no signing key pinned"; return 0; }
-    info "$1: forgetting the pinned key $(key_fp "$(cut -d' ' -f3- "$f")")"
+    info "$1: forgetting the pinned key $([[ ! -s $f ]] && echo "(an empty file)" || key_fp "$(cut -d' ' -f3- "$f")")"
     # the marker says: pin from the next release, not from the installed one
     : > "$f.reset"; chmod 644 "$f.reset"
     rm -f "$f"
@@ -2739,6 +2868,8 @@ note_outage() { # after an update of everything; fails while there is an outage
     runs=$((10#$runs + 1))
     printf '%s %s %s\n' "$since" "$runs" "$told" > "$f" 2>/dev/null || return 0
     outage_since >/dev/null || return 0
+    FIRST_WARNING="no app's source has answered for days (offline, or a firewall, a VPN or a kill switch)"
+    activity update kiwi-updater failed ""
     printf -v day '%(%F)T' "$((10#$since))"
     warn "no source of any installed app has answered since $day, so no updates arrive"
     warn "  (is this computer offline, or does a firewall, a VPN or a kill switch block them?)"
@@ -2756,12 +2887,18 @@ ACTIVITY_MAX=500
 FIRST_WARNING=""
 activity() { # verb url result(ok|failed) version
     [[ $SIDE -ne 0 && $DRY_RUN -eq 0 ]] || return 0
-    local f="$USER_DATA_DIR/activity" who=you n
+    local f="$USER_DATA_DIR/activity" who=you n line tmp
     [[ ${KIWI_UNATTENDED:-0} == 1 ]] && who=timer
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$(dir_name "$2")" "$3" "${4:-}" "$who" \
-        "$([[ $3 == failed ]] && printf '%s' "${FIRST_WARNING//[[:cntrl:]]/ }" || true)" >> "$f" 2>/dev/null || return 0
+    line="$1"$'\t'"$(dir_name "$2")"$'\t'"$3"$'\t'"${4:-}"$'\t'"$who"$'\t'
+    [[ $3 == failed ]] && line+="${FIRST_WARNING//[[:cntrl:]]/ }"
+    # the timer says the same thing every six hours until somebody acts: once is enough
+    if [[ $3 == failed && $who == timer ]]; then
+        [[ "$(awk -F'\t' -v a="$(dir_name "$2")" '$3 == a { sub(/^[^\t]*\t/, ""); l = $0 } END { print l }' "$f" 2>/dev/null)" != "$line" ]] || return 0
+    fi
+    printf '%s\t%s\n' "$(date +%s)" "$line" >> "$f" 2>/dev/null || return 0
     n="$(wc -l < "$f")"
-    (( n <= ACTIVITY_MAX + 100 )) || { tail -n "$ACTIVITY_MAX" "$f" > "$f.new" && mv -f "$f.new" "$f"; }
+    (( n <= ACTIVITY_MAX + 100 )) || { tmp="$(mktemp "$f.XXXXXX")" && tail -n "$ACTIVITY_MAX" "$f" > "$tmp" &&
+        chmod 644 "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"; }
     return 0
 }
 
@@ -2779,7 +2916,11 @@ update_one() { # scope url opts   (appends to global UPDATED array)
     # already sat on the target, so the next run saw HEAD == target and never
     # applied the update that had not actually run.
     local before; before="$(marker_sha "$dir")"
-    # a run that was killed after the checkout left the tree ahead of the record
+    # A run that was killed after the checkout left the tree ahead of the
+    # record, and maybe some of that release's files in place. If the release
+    # is withdrawn since, the installed one is current, and its installer still
+    # has to run.
+    if tree_moved "$dir"; then : > "$dir/.kiwi-repair" 2>/dev/null || true; fi
     restore_installed "$dir" 2>/dev/null || true
     if ! release_not_older "$dir" "$url" "$opts" "$scope"; then
         local sysflag=""; [[ $scope == system ]] && sysflag=" --system"
@@ -3330,9 +3471,9 @@ dispatch() { # verb extra_flag
             info "  ${c_bold}$nm2${c_off} from ${T_URL[$i2]} ($(entry_origin "${T_URL[$i2]}"))"
             [[ -n $why ]] && info "    needs root: $why"
             if [[ $verb == install ]]; then
-                plan_deps system "${T_URL[$i2]}" "$(manifest_get "$d2" DEPENDS "")"
+                plan_root "${T_URL[$i2]}" "${T_OPTS[$i2]}" "$d2"
                 also=()
-                for dl2 in ${DEP_APPS[@]+"${DEP_APPS[@]}"}; do also+=("$(dir_name "${dl2%%$'\t'*}")"); done
+                for dl2 in ${ROOT_COMES[@]+"${ROOT_COMES[@]}"}; do also+=("$(dir_name "${dl2%%$'\t'*}")"); done
                 (( ${#also[@]} )) && info "    also installs as root: ${also[*]}"
             fi
         done
@@ -3362,7 +3503,12 @@ dispatch() { # verb extra_flag
         case "$sh4" in
             current) if [[ "$(marker_sha "$(scope_dir system "${T_URL[$si]}")")" != "${sys_before[${T_URL[$si]}]}" ]]
                      then sh4=updated; fi ;;
-            behind)  sh4=waiting ;;
+            behind)  sh4=waiting
+                     # not in timer mode: there the root part follows by itself
+                     if [[ $(system_mode) != timer ]]; then
+                         FIRST_WARNING="its root part was not updated: it needs your password, or root refused it or failed (kiwi update $(dir_name "${T_URL[$si]}"))"
+                         activity update "${T_URL[$si]}" failed ""
+                     fi ;;
             *)       sh4=unchecked ;;
         esac
         tally "${T_URL[$si]}" "$sh4"
@@ -3524,7 +3670,7 @@ cmd_list() {
     fi
 
     local url opts dir name comp comp_full ver desc scs lbl status target tsha tref sc
-    local found=0 inst miss any_root=0 inst_scs pin_ref
+    local found=0 inst miss any_root=0 inst_scs pin_ref repair
     # where each entry comes from, read once rather than once per row (Q3)
     local -A orig=() origl=(); local osrc ou okey origin
     while IFS=$'\t' read -r osrc ou _; do
@@ -3567,6 +3713,8 @@ cmd_list() {
             fi
         done
         pin_ref="$(entry_opt "$opts" ref "")"
+        # only root has it: root's list says whether it is pinned
+        [[ -n $pin_ref || $inst_scs != system ]] || pin_ref="$(entry_opt "$(scope_opts system "$url" "$opts")" ref "")"
         tref=""
         if (( inst )) && (( ! miss )); then
             status="installed"
@@ -3576,9 +3724,10 @@ cmd_list() {
             status="not-installed"
         fi
         # a failed update left it in pieces (after_failed_update)
+        repair=0
         if (( inst )); then
             for sc in $inst_scs; do
-                [[ -e "$(scope_dir "$sc" "$url")/.kiwi-repair" ]] && status="partial"
+                [[ -e "$(scope_dir "$sc" "$url")/.kiwi-repair" ]] && { status="partial"; repair=1; }
             done
         fi
         if (( inst )); then
@@ -3607,6 +3756,7 @@ cmd_list() {
                         st="${st#*$US}"; tref="${st%%$US*}"
                     fi
                 fi
+                (( ! repair )) || status="partial"      # a newer release does not make it whole
             fi
         fi
 
@@ -3625,7 +3775,7 @@ cmd_list() {
             # 18: the name for people (manifest TITLE); 19: the app this one
             # belongs to (HOST, or for a module the app it needs), as an add-on
             local host="${MF[HOST]:-}"
-            [[ -n $host || " $comp_full " != *" module "* ]] || host="${MF[DEPENDS]%% *}"
+            [[ -n $host || " $comp_full " != *" module "* ]] || { host="${MF[DEPENDS]:-}"; host="${host%% *}"; }
             [[ $host =~ $NAME_RE && $host != "$name" ]] || host=""
             # 20: the desktop entry that opens it (DESKTOP_ID)
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -3796,6 +3946,36 @@ plan_deps() { # scope url "a b c"
     done
 }
 
+# Everything that installing <url> brings along as root, at the releases root
+# would use: read from the release its root part goes to, and on through the
+# apps those need. Sets ROOT_COMES ("url<TAB>commit", commit empty when its
+# source does not answer).
+ROOT_COMES=()
+plan_root() { # url opts dir
+    local t sha ref st dir="$3" u o line home deps seen; local -a todo=()
+    ROOT_COMES=(); seen=" $(norm_url "$1") "
+    todo=("$1"$'\t'"$2")
+    while (( ${#todo[@]} )); do
+        line="${todo[0]}"; todo=("${todo[@]:1}"); u="${line%%$'\t'*}"; o="${line#*$'\t'}"
+        t="$(remote_target "$u" "$o" || true)"; sha="${t%%$'\t'*}"; ref="${t#*$'\t'}"
+        st="$(scope_target system "$u" "$o" "$sha" "$ref")"
+        sha="${st%%$US*}"; st="${st#*$US}"; ref="${st%%$US*}"
+        if [[ "$(norm_url "$u")" != "$(norm_url "$1")" ]]; then
+            ROOT_COMES+=("$u"$'\t'"$sha")
+            dir="$(sync_meta "$u" "$o")" || continue
+        fi
+        if [[ -n $sha ]] && home="$(commit_home "$dir" "$u" "$sha" "$ref")"; then deps="$(manifest_at "$home" "$sha" DEPENDS "")"
+        else deps="$(manifest_get "$dir" DEPENDS "")"; fi
+        [[ -n $deps ]] || continue
+        plan_deps system "$u" "$deps"
+        for line in ${DEP_APPS[@]+"${DEP_APPS[@]}"}; do
+            u="$(norm_url "${line%%$'\t'*}")"
+            [[ $seen == *" $u "* ]] || { seen+="$u "; todo+=("$line"); }
+        done
+    done
+    return 0
+}
+
 # Install the kiwi apps <url> depends on, before <url> itself. Leaves the
 # commands still missing in DEPS_MISSING for the caller's warning.
 ensure_deps() { # scope url "a b c"
@@ -3938,12 +4118,11 @@ cmd_info() { # [--porcelain] [--installer] name
         # what installing the system half would ALSO install as root (M4)
         local sys_first=()
         if [[ $scs == *system* ]]; then
-            plan_deps system "$url" "$deps"
-            for dl in ${DEP_APPS[@]+"${DEP_APPS[@]}"}; do sys_first+=("$(dir_name "${dl%%$'\t'*}")"); done
-            local dt sys_first_at=()
-            for dl in ${DEP_APPS[@]+"${DEP_APPS[@]}"}; do
-                dt="$(remote_target "${dl%%$'\t'*}" "$(strip_ref_opts "${dl#*$'\t'}")" || true)"
-                [[ -n $dt ]] && sys_first_at+=("$(dir_name "${dl%%$'\t'*}")=${dt%%$'\t'*}")
+            plan_root "$url" "$opts" "$dir"
+            local sys_first_at=()
+            for dl in ${ROOT_COMES[@]+"${ROOT_COMES[@]}"}; do
+                sys_first+=("$(dir_name "${dl%%$'\t'*}")")
+                [[ -n ${dl#*$'\t'} ]] && sys_first_at+=("$(dir_name "${dl%%$'\t'*}")=${dl#*$'\t'}")
             done
         fi
         printf 'depends_installs_system=%s\n' "${sys_first[*]:-}"
@@ -3978,6 +4157,9 @@ cmd_info() { # [--porcelain] [--installer] name
         done
         # 3.3.0: and of the apps that come along as root, "name=commit" each
         printf 'depends_target_system=%s\n' "${sys_first_at[*]:-}"
+        # 3.6.5: the pin of the root part, which root's own list holds
+        printf 'pinned_system=%s\n' \
+            "$([[ $scs == *system* ]] && entry_opt "$(scope_opts system "$url" "$opts")" ref "" || true)"
         return 0
     fi
 
@@ -4142,7 +4324,9 @@ cmd_diff() {
         fi
         # (-w: a clone git would read but this user cannot fetch into is no use here either)
         if [[ -w $dir/.git ]] && git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
-            git_net -C "$dir" fetch --quiet --tags origin 2>/dev/null ||
+            # beside an update of the same clone, not into it: with its lock, shared
+            ( if [[ $SIDE -ne 0 ]]; then exec 8<>"$USER_DATA_DIR/lock" && flock -s -w 20 8 || exit 1; fi
+              git_net -C "$dir" fetch --quiet --tags origin 2>/dev/null 8>&- ) 2>/dev/null ||
                 warn "could not fetch — showing only what is already local"
             git -C "$dir" cat-file -e "$tsha^{commit}" 2>/dev/null ||
                 git_net -C "$dir" fetch --quiet origin "$tref" 2>/dev/null || true
@@ -4300,14 +4484,17 @@ $(root_skew_advice "$have")"
         if [[ ! -f $lock ]]; then _good "$sc: no lock file"; continue; fi
         who="$(head -1 "$lock" 2>/dev/null || true)"
         host="${who%% *}"; pid="${who#*pid=}"; pid="${pid%% *}"; pid="${pid//[!0-9]/}"
-        # flock works on a read-only descriptor, so root's lock can be tested
-        # from a user account as long as the file can be read (it is 644).
+        # Root's is not readable for anybody else (own_lock_file).
         if [[ ! -r $lock ]]; then
             _note "$sc: $lock is not readable by this user, cannot test it"
         elif ( exec 8<"$lock" && flock -n 8 ) 2>/dev/null; then
             _good "$sc: free"
+        elif ( exec 8<"$lock" && flock -s -n 8 ) 2>/dev/null; then
+            _note "$sc: a listing is refreshing its details right now"
         elif [[ $host == "$me" && -n $pid ]] && ! kill -0 "$pid" 2>/dev/null; then
-            _bad "$sc: lock held but pid $pid is gone — stale. Remove $lock"
+            # never "remove it": with a new file, two runs could hold "the" lock
+            _bad "$sc: lock held but pid $pid is gone — stale: something that run started still has it open.
+  Which one: fuser $lock   (stop that, and the lock is free)"
         else
             _note "$sc: held right now${who:+ by $who}"
         fi
@@ -4382,6 +4569,10 @@ $(root_skew_advice "$have")"
                 [[ -r $d && -x $d && -r "$d/.kiwi-installed" || ! -e "$d/.kiwi-installed" ]] ||
                     _bad "$(basename "$d") (system) is not readable by users; the user view of it is wrong.
   sudo chmod -R a+rX $d"
+                if [[ -r $d/.kiwi-installed ]] && ! [[ "$(head -1 "$d/.kiwi-installed")" =~ ^[0-9a-f]{40,64}$ ]]; then
+                    _bad "$(basename "$d") (system) has an installed marker with no commit in it, so it is not listed.
+  sudo kiwi update --system $(basename "$d")"
+                fi
             done
         fi
     fi
@@ -4632,7 +4823,10 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
                 [[ -f "$d2/apps.list" ]] && \
                     apps2="$(grep -Evc '^[[:space:]]*(#|$)' "$d2/apps.list" 2>/dev/null)" || true
                 if (( PORCELAIN )); then
-                    printf '%s\t%s\t%s\t%s\n' "$n2" "$url2" "$apps2" "$ds2"
+                    # 5: who registered it
+                    local who2=""; [[ $SIDE -eq 0 ]] || ! list_has "$USER_CATALOGS" "$url2" || who2=user
+                    list_has "$SYS_CATALOGS" "$url2" && who2+="${who2:+ }system"
+                    printf '%s\t%s\t%s\t%s\t%s\n' "$n2" "$url2" "$apps2" "$ds2" "$who2"
                 else
                     printf '%s%-24s%s %s\n' "$c_bold" "$n2" "$c_off" "$ds2"
                     printf '  %s%s  ·  %s app(s)%s\n' "$c_dim" "$url2" "$apps2" "$c_off"
@@ -4650,8 +4844,20 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             as_root_kiwi catalog remove "$url" --system
                 return
             fi
-            list_has "$f" "$url" || die "not registered in $f"
-            list_drop "$f" "$url"
+            if ! list_has "$f" "$url"; then
+                [[ $SIDE -ne 0 ]] && list_has "$SYS_CATALOGS" "$url" &&
+                    die "this catalog is registered for root, not in $f.
+To remove it there (asks for your password): kiwi catalog remove $url --system"
+                die "not registered in $f"
+            fi
+            list_drop "$f" "$url" || die "could not write $f — it is as it was"
+            if [[ $SIDE -ne 0 ]] && list_has "$SYS_CATALOGS" "$url"; then
+                info "removed from your list"
+                warn "it is also registered for root, which goes on updating root parts from it$(
+                    grep -qF -- "$url" < <(catalog_urls) && echo ', and its apps stay listed')."
+                warn "  To remove it there too (asks for your password): kiwi catalog remove $url --system"
+                return 0
+            fi
             local cdir; cdir="$(catalogs_dir)/$(dir_name "$url")"
             rm -rf "${cdir:?}"
             info "catalog removed (installed apps stay until uninstalled)"
@@ -4671,7 +4877,7 @@ Both would share one clone. Rename the repo, or use a fork with a distinct name.
             [[ -n $found ]] || die "no registered catalog called '$which' (see 'kiwi catalog list')"
             f3="$(catalog_pin "$found")"
             [[ -f $f3 ]] || { info "catalog $(dir_name "$found"): no signing key pinned"; return 0; }
-            info "catalog $(dir_name "$found"): forgetting the pinned key $(key_fp "$(cut -d' ' -f3- "$f3")")"
+            info "catalog $(dir_name "$found"): forgetting the pinned key $([[ ! -s $f3 ]] && echo "(an empty file)" || key_fp "$(cut -d' ' -f3- "$f3")")"
             rm -f "$f3" "$f3.signed"
             info "  its next signed commit pins the key that signed it"
             ;;
@@ -4749,6 +4955,17 @@ GUI_CHOICE=""      # ""=auto/keep, 0=cli-only, 1=with-gui (install/update)
 # per app and scope; the process that runs the installer compares it with the
 # commit it checked out, and stops when they differ.
 declare -A EXPECT=()
+# By repository, before anything is fetched: a manifest's NAME is the
+# release's to change, and with it gone the comparison found nothing to compare.
+expect_by_repo() {
+    local k line
+    for k in ${EXPECT[@]+"${!EXPECT[@]}"}; do
+        line="$(resolve "${k%:*}")" || continue      # root without a clone of it: not_as_shown
+        line="$(dir_name "${line%%$'\t'*}"):${k##*:}"
+        [[ $line != "$k" ]] || continue
+        EXPECT[$line]="${EXPECT[$k]}"; unset "EXPECT[$k]"
+    done
+}
 expected_commit() { # scope url -> the commit the caller named for it, if any
     local k
     for k in "$(app_name "$1" "$2"):$1" "$(dir_name "$2"):$1"; do
@@ -4757,7 +4974,16 @@ expected_commit() { # scope url -> the commit the caller named for it, if any
     return 0
 }
 not_as_shown() { # scope url checked_out_commit -> true (and says so) when another commit was expected
-    local exp; exp="$(expected_commit "$1" "$2")"
+    local exp k; exp="$(expected_commit "$1" "$2")"
+    if [[ -z $exp ]]; then
+        # named by a name no listed app has: it may have been this one's
+        for k in ${EXPECT[@]+"${!EXPECT[@]}"}; do
+            [[ ${k##*:} == "$1" ]] && ! resolve "${k%:*}" >/dev/null || continue
+            warn "$(dir_name "$2") ($1): a release of '${k%:*}' was shown, and nothing here is called that (any more)."
+            warn "  Nothing was run. Look at it again (kiwi info --installer $(dir_name "$2")), then repeat."
+            return 0
+        done
+    fi
     [[ -n $exp && $exp != "$3" ]] || return 1
     warn "$(app_name "$1" "$2") ($1): the release is not the one that was shown."
     warn "  shown:    ${exp:0:12}"
@@ -4867,7 +5093,9 @@ command -v awk >/dev/null 2>&1 || die "awk is required: $(pkg_hint awk)"
 # BusyBox semantics was declined (PORTPLAN P2): say what to install, here,
 # instead of failing halfway through an install.
 gnu_tools_ok() {
-    realpath -e / >/dev/null 2>&1 && flock -w 0 / true 2>/dev/null &&
+    # (99: somebody has "/" locked. That flock knows the options, and it is all
+    # this asks. Two kiwis starting at once told each other they had BusyBox.)
+    realpath -e / >/dev/null 2>&1 && { flock -s -E 99 -w 0 / true 2>/dev/null || (( $? == 99 )); } &&
         find / -maxdepth 0 -uid 0 >/dev/null 2>&1
 }
 gnu_tools_ok || die "kiwi needs the GNU versions of realpath, flock and find (BusyBox has too few options):
@@ -4974,8 +5202,8 @@ case "$CMD" in
 register it first (kiwi add --system <url>, https:// only), then install by name"
                      done
                  fi
-                 collect_targets "${ARGS[@]}"; dispatch install ;;
-    update)      sync_catalogs; collect_targets "${ARGS[@]:---all}"; dispatch update ;;
+                 expect_by_repo; collect_targets "${ARGS[@]}"; dispatch install ;;
+    update)      sync_catalogs; expect_by_repo; collect_targets "${ARGS[@]:---all}"; dispatch update ;;
     uninstall)   [[ ${#ARGS[@]} -gt 0 ]] || die "usage: kiwi uninstall <name...>"
                  collect_targets "${ARGS[@]}"; dispatch uninstall ;;
     pin)         cmd_pin ${ARGS[@]+"${ARGS[@]}"} ;;

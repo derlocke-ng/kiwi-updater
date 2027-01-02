@@ -2288,7 +2288,7 @@ t_N14() { # --gui and --cli-only are acted on and remembered, also on the instal
     # shellcheck disable=SC2034,SC1090  # read by the function sourced out of install.sh
     sm() { ( CLI_ONLY=${2:-0}; [[ -n ${1:-} ]] && KIWI_GUI=$1 || unset KIWI_GUI
              unset KIWI_SCOPE; SELF_PENDING=()
-             source <(sed -n '/^self_marker() {/,/^}/p; /^self_markers_commit() {/,/^}/p' $W/install.sh)
+             source <(sed -n '/^durable() {/,/^}/p; /^self_marker() {/,/^}/p; /^self_markers_commit() {/,/^}/p' $W/install.sh)
              self_marker $w; self_markers_commit 0; sed -n 's/^gui=//p' $w/.kiwi-installed | tr -d '\n'; echo "/$(wc -l < $w/.kiwi-installed)" ); }
     r+=("self:none=$(sm)")
     r+=("cli-only=$(sm "" 1)")
@@ -2448,7 +2448,7 @@ t_SC5() { # a catalog key pinned ahead holds from the first fetch (scan finding 
     # the installer's pin for the Kiwi catalog comes with its enforcement mark
     rm -rf $d; mkdir -p $d
     # shellcheck disable=SC1090
-    pinit() { ( source <(sed -n '/^KIWI_SIGNER=/p; /^KIWI_ORG=/p; /^DEFAULT_CATALOG=/p; /^pin_default_catalog() {/,/^}/p' $W/install.sh); pin_default_catalog $d ); }
+    pinit() { ( source <(sed -n '/^KIWI_SIGNER=/p; /^KIWI_ORG=/p; /^DEFAULT_CATALOG=/p; /^durable() {/,/^}/p; /^write_pin() {/,/^}/p; /^pin_default_catalog() {/,/^}/p' $W/install.sh); pin_default_catalog $d ); }
     pinit; pin=$d/catalogs/kiwi-catalog
     [[ -s $pin && -e $pin.signed ]] && r+=("fresh=enforced") || r+=("fresh=advisory")
     rm -f $pin.signed; pinit
@@ -2909,13 +2909,314 @@ t_KA2() { # root without a terminal and without a desktop: sudo that needs no pa
     check KA2 "${r[*]}" f
 }
 
+# ---- hardening after the scans of 2027-01-02: moves, pins, what was shown ----
+t_G01() { # an app that goes on under another name keeps its own key
+    local r=() u=https://kiwi.test
+    chmod 777 /tmp; : > /tmp/kt-mv-user.log; chmod 666 /tmp/kt-mv-user.log
+    mvrepo old gva 1.0.0 $KEYA sha1; mvrepo x gvb 1.0.0 $KEYB sha1
+    mvcat c gcat $KEYA "" $u/old/gva.git $u/x/gvb.git
+    ku catalog add $u/c/gcat.git >/dev/null 2>&1; ku install gva gvb >/dev/null 2>&1; ku uninstall gvb >/dev/null 2>&1
+    [[ -f "$(urepo gva)/.kiwi-installed" && ! -e "$(urepo gvb)/.kiwi-installed" ]] && r+=("ready") || r+=("NOT-ready")
+    rm -rf $GITROOT/x/gvb.git; mvrepo x gvb 2.0.0 $KEYB
+    mvcat c gcat $KEYA "" "$u/x/gvb.git was=$u/old/gva.git"
+    ku update >/dev/null 2>&1; ku update >/dev/null 2>&1
+    grep -q 'gvb 2.0.0' /tmp/kt-mv-user.log && r+=("other-key=RAN") || r+=("other-key=refused")
+    # the same with the right key goes through, whatever was left from an earlier app of that name
+    rm -rf $GITROOT/x/gvb.git; mvrepo x gvb 2.1.0 $KEYA
+    ku update >/dev/null 2>&1; grep -q 'gvb 2.1.0 update' /tmp/kt-mv-user.log && r+=("own-key=goes") || r+=("own-key=NO")
+    f() { [[ "${r[*]}" == "ready other-key=refused own-key=goes" ]]; }
+    check G01 "${r[*]}" f
+}
+
+t_G02() { # a catalog that moves does not take the place of another one
+    local r=() u=https://kiwi.test c=$TH/.config/kiwi-updater/signers/catalogs d=$TH/.local/share/kiwi-updater/catalogs
+    mkapp a g2 user; mvcat c gmain $KEYA "" $u/a/g2.git; mvcat c gother $KEYB "" $u/a/g2.git
+    ku catalog add $u/c/gmain.git >/dev/null 2>&1; ku catalog add $u/c/gother.git >/dev/null 2>&1
+    mvcat e gmain $KEYB "" $u/e/evil.git; mvcat c gother $KEYB "MOVED_TO=$u/e/gmain.git" $u/a/g2.git
+    ku sync >/dev/null 2>&1
+    grep -qF "$(cut -d' ' -f2 $KEYA.pub)" $c/gmain && r+=("key=kept") || r+=("key=REPLACED")
+    [[ "$(git -C $d/gmain config remote.origin.url)" == "$u/c/gmain.git" && -d $d/gother ]] && r+=("catalog=kept") || r+=("catalog=REPLACED")
+    f() { [[ "${r[*]}" == "key=kept catalog=kept" ]]; }
+    check G02 "${r[*]}" f
+}
+
+t_G03() { # --expect holds for an app whose manifest name is not its repository's, also when that name changes
+    local r=() v1 rc L=/tmp/kt-g3.log
+    mkapp a g3 system 'echo ran >> /tmp/kt-g3.log'
+    ( cd /tmp/kt-work-a-g3 && sed -i 's/^NAME=.*/NAME=gthree/' kiwi.manifest && git commit -qam n ); release a g3 v1.1.0
+    v1="$(git -C /tmp/kt-work-a-g3 rev-parse 'v1.1.0^{commit}')"
+    mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/g3.git > /etc/kiwi-updater/apps.list; rootkiwi
+    ku list >/dev/null 2>&1; : > $ESC; ku install gthree --system --expect "gthree:system=$v1" >/dev/null 2>&1
+    grep -q -- "--expect g3:system=$v1" $ESC && r+=("to-root=by-repository") || r+=("to-root=by-name")
+    ( cd /tmp/kt-work-a-g3 && sed -i 's/^NAME=.*/NAME=gother/' kiwi.manifest && git commit -qam n ); release a g3 v1.2.0
+    kr install --expect "gthree:system=$v1" g3 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $L ]] && r+=("renamed=refused") || r+=("renamed=RAN")
+    rm -f $L; kr install --expect "g3:system=$v1" g3 >/dev/null 2>&1; rc=$?
+    [[ $rc -ne 0 && ! -e $L ]] && r+=("by-repository=refused") || r+=("by-repository=RAN")
+    f() { [[ "${r[*]}" == "to-root=by-repository renamed=refused by-repository=refused" ]]; }
+    check G03 "${r[*]}" f
+}
+
+t_G04() { # everything that comes along as root is named, with its commit
+    local r=() o u=https://kiwi.test/a x
+    mkapp a g4c system; mkapp a g4b system; mkapp a g4 "user system"
+    ( cd /tmp/kt-work-a-g4b && echo DEPENDS=g4c >> kiwi.manifest && git commit -qam d ); release a g4b v1.1.0
+    ( cd /tmp/kt-work-a-g4 && echo DEPENDS=g4b >> kiwi.manifest && git commit -qam d ); release a g4 v2.0.0
+    mkdir -p /etc/kiwi-updater; printf '%s\n' $u/g4.git $u/g4b.git $u/g4c.git > /etc/kiwi-updater/apps.list
+    o="$(ku info --porcelain g4 2>/dev/null)"
+    x="$(sed -n 's/^depends_installs_system=//p' <<<"$o" | tr ' ' '\n' | sort | xargs)"
+    [[ $x == "g4b g4c" ]] && r+=("chain=named") || r+=("chain=$x")
+    x="$(sed -n 's/^depends_target_system=//p' <<<"$o" | tr ' ' '\n' | grep -c =)"; [[ $x == 2 ]] && r+=("commits=2") || r+=("commits=$x")
+    # your part held at an older release that needed nothing: root's goes to the newest
+    mkcat c g4cat "$u/g4.git ref=v1.0.0" $u/g4b.git $u/g4c.git; ku catalog add $GITROOT/c/g4cat.git >/dev/null 2>&1
+    o="$(ku info --porcelain g4 2>/dev/null)"
+    x="$(sed -n 's/^depends_installs_system=//p' <<<"$o" | tr ' ' '\n' | sort | xargs)"
+    [[ $x == "g4b g4c" ]] && r+=("roots-release=named") || r+=("roots-release=$x")
+    rootkiwi; o="$(ku install --system g4 2>&1)"; grep -q 'also installs as root:.*g4c' <<<"$o" && r+=("prompt=named") || r+=("prompt=NOT")
+    f() { [[ "${r[*]}" == "chain=named commits=2 roots-release=named prompt=named" ]]; }
+    check G04 "${r[*]}" f
+}
+
+t_G06() { # a package list only ever installs
+    local r=() p o
+    mkdir -p /tmp/kt-g6; printf 'PACKAGES=good-pkg g++ %s\n' 'other-' > /tmp/kt-g6/kiwi.manifest
+    o="$(bash -c 'set -uo pipefail; MANIFEST=kiwi.manifest; pkg_manager() { echo apt; }; pkg_installed() { return 1; }
+        eval "$(sed -n "/^manifest_get()/,/^}/p; /^manifest_parse()/,/^}/p; /^manifest_load()/,/^}/p; /^split_words()/,/^}/p; /^dep_packages()/,/^}/p" '$K')"; declare -A MF=(); WORDS=(); dep_packages /tmp/kt-g6 x' 2>&1)"
+    [[ $o != *other-* ]] && r+=("minus=refused") || r+=("minus=TAKEN[$o]")
+    printf 'PACKAGES=good-pkg g++\n' > /tmp/kt-g6/kiwi.manifest
+    o="$(bash -c 'set -uo pipefail; MANIFEST=kiwi.manifest; pkg_manager() { echo apt; }; pkg_installed() { return 1; }
+        eval "$(sed -n "/^manifest_get()/,/^}/p; /^manifest_parse()/,/^}/p; /^manifest_load()/,/^}/p; /^split_words()/,/^}/p; /^dep_packages()/,/^}/p" '$K')"; declare -A MF=(); WORDS=(); dep_packages /tmp/kt-g6 x' 2>&1)"
+    [[ $o == "good-pkg g++" ]] && r+=("names=taken") || r+=("names=[$o]")
+    f() { [[ "${r[*]}" == "minus=refused names=taken" ]]; }
+    check G06 "${r[*]}" f
+}
+
+t_G07() { # an address somebody listed and did not install yet is the one that gets installed
+    local r=() u=https://kiwi.test
+    mvrepo old g7 1.0.0 $KEYA sha1; mvrepo new g7 2.0.0 $KEYB sha1; : > /tmp/kt-mv-user.log; chmod 666 /tmp/kt-mv-user.log
+    ulist $u/old/g7.git; mvcat c g7cat $KEYB "" "$u/new/g7.git was=$u/old/g7.git"
+    ku catalog add $u/c/g7cat.git >/dev/null 2>&1
+    [[ "$(ku list --porcelain 2>/dev/null | awk -F'\t' '$1=="g7"{print $6}')" == "$u/old/g7.git" ]] && r+=("list=yours") || r+=("list=CHANGED")
+    ku install g7 >/dev/null 2>&1; [[ "$(git -C "$(urepo g7)" config remote.origin.url)" == "$u/old/g7.git" ]] && r+=("install=yours") || r+=("install=CHANGED")
+    f() { [[ "${r[*]}" == "list=yours install=yours" ]]; }
+    check G07 "${r[*]}" f
+}
+
+t_G08() { # root's lock is root's
+    local r=() L=/var/lib/kiwi-updater/lock
+    mkapp a g8 system; mkdir -p /etc/kiwi-updater /var/lib/kiwi-updater; echo https://kiwi.test/a/g8.git > /etc/kiwi-updater/apps.list
+    : > $L; chmod 644 $L; kr install g8 >/dev/null 2>&1
+    runuser -u $T -- bash -c "exec 8<$L && flock -n 8" 2>/dev/null && r+=("user=CAN-LOCK") || r+=("user=cannot-lock")
+    grep -qi 'remove .*lock' <<<"$(ku doctor 2>&1)" && r+=("doctor=WRONG") || r+=("doctor=ok")
+    f() { [[ "${r[*]}" == "user=cannot-lock doctor=ok" ]]; }
+    check G08 "${r[*]}" f
+}
+
+t_G10() { # root's own kiwi makes its temporary files where only root can
+    local r=() d=/tmp/kt-g10 b=/tmp/kt-g10-bin
+    mkapp a g10 user; mkdir -p $d $b; chown $T $d
+    printf '#!/bin/sh\no=$(%s "$@"); echo "$o" >> /tmp/kt-g10.log; echo "$o"\n' "$(command -v mktemp)" > $b/mktemp; chmod 755 $b/mktemp
+    env -i HOME=/root USER=root TMPDIR=$d PATH=$b:$STUBS:/usr/bin:/bin bash $K list --no-sync >/dev/null 2>&1 </dev/null
+    grep -q "^$d/" /tmp/kt-g10.log && r+=("callers-folder=USED") || r+=("callers-folder=not-used")
+    grep -q "^/tmp/kiwi-" /tmp/kt-g10.log && r+=("cache=made") || r+=("cache=NOT-made")
+    f() { [[ "${r[*]}" == "callers-folder=not-used cache=made" ]]; }
+    check G10 "${r[*]}" f
+}
+
+t_G11() { # one app with an incomplete manifest does not stop the listing
+    local r=() o rc
+    mkapp a g11a user; mkapp a g11z user
+    ( cd /tmp/kt-work-a-g11a && sed -i 's/^COMPONENTS=.*/COMPONENTS=module/' kiwi.manifest && git commit -qam m ); release a g11a v1.1.0
+    ulist $GITROOT/a/g11a.git $GITROOT/a/g11z.git
+    o="$(ku list --porcelain 2>/dev/null)"; rc=$?
+    [[ $rc -eq 0 && $(grep -c $'\t' <<<"$o") -eq 2 ]] && r+=("rows=2") || r+=("rows=$(grep -c $'\t' <<<"$o")(rc$rc)")
+    f() { [[ "${r[*]}" == "rows=2" ]]; }
+    check G11 "${r[*]}" f
+}
+
+# ---- and what breaks: cut off, a full disk, two at once ----
+t_G21() { # a mode file that was cut off does not change how root's part works
+    local r=() H=/usr/local/libexec/kiwi-system-update m=/etc/kiwi-updater/mode
+    selffix $KEYA; cp $KEYA.pub /tmp/kt-g21; printf 'x namespaces="git" %s\n' "$(cut -d' ' -f1,2 $KEYA.pub)" > /etc/kiwi-updater/self-signers
+    in_() { env -i HOME=/root USER=root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $W/install.sh "$@" </dev/null >>/tmp/kt-g21.log 2>&1; }
+    in_ install --with-system=manual; [[ "$(cat $m)" == manual && ! -e $H ]] && r+=("manual") || r+=("NOT-manual")
+    : > $m; in_ update; [[ "$(cat $m)" == manual && ! -e $H ]] && r+=("cut=manual") || r+=("cut=$(cat $m),$([[ -e $H ]] && echo HELPER)")
+    in_ install --with-system=timer; : > $m; in_ update
+    [[ "$(cat $m)" == timer && -e /etc/systemd/system/kiwi-updater-root.timer && ! -e $H ]] && r+=("cut=timer") || r+=("cut-timer=$(cat $m)")
+    f() { [[ "${r[*]}" == "manual cut=manual cut=timer" ]]; }
+    check G21 "${r[*]}" f
+}
+
+# full <command>: with a disk that takes no more data (files can be made, nothing can be written)
+full() { runuser -u $T -- env -i HOME=$TH USER=$T PATH=$STUBS:/usr/bin:/bin KIWI_LOCK_WAIT=3 bash -c 'trap "" XFSZ; ulimit -f 0; exec "$@"' x "$@" </dev/null; }
+t_G22() { # pinning on a full disk leaves the list as it was
+    local r=() l=$TH/.config/kiwi-updater/apps.list b rc s=$TH/.config/kiwi-updater/settings
+    mkapp a g22 user; mkapp a g22b user; ulist "$GITROOT/a/g22.git ref=v1.0.0" $GITROOT/a/g22b.git; b="$(cat $l)"
+    full bash $K unpin g22 >/dev/null 2>&1; rc=$?
+    [[ "$(cat $l)" == "$b" ]] && r+=("list=kept") || r+=("list=LOST")
+    (( rc )) && r+=("said") || r+=("SILENT")
+    [[ -z "$(find $TH/.config/kiwi-updater -name 'apps.list.*')" ]] && r+=("clean") || r+=("left-over")
+    f() { [[ "${r[*]}" == "list=kept said clean" ]]; }
+    check G22 "${r[*]}" f
+}
+
+t_G23() { # a pin that was cut off is not "no pin"
+    local r=() u=https://kiwi.test p=$TH/.config/kiwi-updater/signers c=$TH/.local/share/kiwi-updater/catalogs/g23cat h
+    mkapp a g23 user; resign a g23 v1.0.0 $KEYA; mvcat c g23cat $KEYA "" $u/a/g23.git; ku catalog add $u/c/g23cat.git >/dev/null 2>&1
+    h="$(git -C $c rev-parse HEAD)"
+    : > $p/catalogs/g23cat; ( cd /tmp/kt-cat-c-g23cat && echo x > y && git add -A && git commit -qm unsigned && git push -q $GITROOT/c/g23cat.git HEAD:main )
+    ku sync >/dev/null 2>&1; [[ "$(git -C $c rev-parse HEAD)" == "$h" ]] && r+=("unsigned=refused") || r+=("unsigned=FOLLOWED")
+    : > $p/catalogs/g23cat; mvcat c g23cat $KEYB "A=1" $u/a/g23.git
+    ku sync >/dev/null 2>&1; [[ "$(git -C $c rev-parse HEAD)" == "$h" ]] && r+=("other-key=refused") || r+=("other-key=FOLLOWED")
+    grep -qF "$(cut -d' ' -f2 $KEYA.pub)" $p/catalogs/g23cat && r+=("catalog-pin=mended") || r+=("catalog-pin=NOT")
+    # an app: from its installed signed release; without one, kiwi asks
+    ku install g23 >/dev/null 2>&1; : > $p/g23; release_signed a g23 v1.1.0 $KEYB
+    ku update g23 >/dev/null 2>&1; grep -qF "$(cut -d' ' -f2 $KEYA.pub)" $p/g23 && r+=("app-pin=mended") || r+=("app-pin=NOT")
+    mkapp a g23n user; ku add $u/a/g23n.git >/dev/null 2>&1; ku install g23n >/dev/null 2>&1; : > $p/g23n; release a g23n v1.1.0
+    ku update g23n >/dev/null 2>&1
+    [[ "$(head -1 "$(urepo g23n)/.kiwi-installed")" == "$(git -C /tmp/kt-work-a-g23n rev-parse 'v1.0.0^{commit}')" ]] && r+=("unknown=asks") || r+=("unknown=UPDATED")
+    ku trust g23n >/dev/null 2>&1; ku update g23n >/dev/null 2>&1
+    [[ "$(head -1 "$(urepo g23n)/.kiwi-installed")" == "$(git -C /tmp/kt-work-a-g23n rev-parse 'v1.1.0^{commit}')" ]] && r+=("trust=goes-on") || r+=("trust=STUCK")
+    f() { [[ "${r[*]}" == "unsigned=refused other-key=refused catalog-pin=mended app-pin=mended unknown=asks trust=goes-on" ]]; }
+    check G23 "${r[*]}" f
+}
+
+t_G24() { # a state file that was cut off hides no app
+    local r=() S=/var/lib/kiwi-updater/state x n
+    mkapp a g24 system; mkapp a g24b system; mkdir -p /etc/kiwi-updater; printf 'https://kiwi.test/a/%s.git\n' g24 g24b > /etc/kiwi-updater/apps.list
+    rootkiwi; kr install g24 g24b >/dev/null 2>&1; cp $S /tmp/kt-g24
+    st() { ku list --porcelain --no-sync 2>/dev/null | awk -F'\t' '$4=="installed"' | grep -c .; }
+    [[ $(st) == 2 ]] && r+=("whole=2") || r+=("whole=$(st)")
+    for n in 1 4; do head -$n /tmp/kt-g24 > $S; x="$(st)"; [[ $x == 2 ]] && r+=("cut$n=2") || r+=("cut$n=$x"); done
+    # one an older root part wrote has no such end
+    printf 'kiwi-state 1\nprotocol\t1\nversion\t3.6.4\n' > $S; grep ^app /tmp/kt-g24 >> $S; [[ $(st) == 2 ]] && r+=("older=2") || r+=("older=$(st)")
+    f() { [[ "${r[*]}" == "whole=2 cut1=2 cut4=2 older=2" ]]; }
+    check G24 "${r[*]}" f
+}
+
+t_G25() { # an update that is killed is not forgotten
+    local r=() m=$TH/.local/share/g25
+    # v1's installer, run again to put things back, is killed together with kiwi
+    mkapp a g25 user 'mkdir -p $KIWI_PREFIX/share/g25; echo one > $KIWI_PREFIX/share/g25/a; [[ $1 != update || ! -e /tmp/kt-g25-kill ]] || { pkill -9 -u kiwitest -f kiwi-under-test/bin/kiwi; exit 1; }; echo one > $KIWI_PREFIX/share/g25/b'
+    ulist $GITROOT/a/g25.git; ku install g25 >/dev/null 2>&1; : > /tmp/kt-g25-kill
+    ( cd /tmp/kt-work-a-g25 && sed -i 's/^mkdir.*/echo two > $KIWI_PREFIX\/share\/g25\/b; exit 1/' install.sh ); release a g25 v2.0.0
+    ku update g25 >/dev/null 2>&1; rm -f /tmp/kt-g25-kill
+    [[ "$(cat $m/a $m/b)" == $'one\ntwo' ]] && r+=("mixed") || r+=("NOT-mixed")
+    [[ -e "$(urepo g25)/.kiwi-repair" ]] && r+=("put-back-killed=marked") || r+=("put-back-killed=FORGOTTEN")
+    ( cd /tmp/kt-work-a-g25 && git tag -d v2.0.0 >/dev/null; git push -q origin :refs/tags/v2.0.0 ); ku update g25 >/dev/null 2>&1
+    [[ "$(cat $m/a $m/b)" == $'one\none' ]] && r+=("then=repaired") || r+=("then=MIXED")
+    # killed in the new release's installer, and that release is withdrawn
+    ( cd /tmp/kt-work-a-g25 && sed -i 's/^echo two.*/echo two > $KIWI_PREFIX\/share\/g25\/b; pkill -9 -u kiwitest -f kiwi-under-test\/bin\/kiwi; exit 1/' install.sh ); release a g25 v2.1.0
+    ku update g25 >/dev/null 2>&1; ( cd /tmp/kt-work-a-g25 && git push -q origin :refs/tags/v2.1.0 ); ku update g25 >/dev/null 2>&1
+    [[ "$(cat $m/a $m/b)" == $'one\none' ]] && r+=("new-killed=repaired") || r+=("new-killed=MIXED")
+    f() { [[ "${r[*]}" == "mixed put-back-killed=marked then=repaired new-killed=repaired" ]]; }
+    check G25 "${r[*]}" f
+}
+
+t_G26() { # a root part that needs repair is said, and is no success
+    local r=() o rc R=/var/lib/kiwi-updater/repos/g26 H=/usr/local/libexec/kiwi-system-update
+    mkapp a g26 system; mkapp a g26u user; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/g26.git > /etc/kiwi-updater/apps.list
+    rootkiwi; printf '#!/bin/sh\nexit 1\n' > $H; chmod 755 $H; kr install g26 >/dev/null 2>&1; : > $R/.kiwi-repair
+    ku update g26 >/dev/null 2>&1; rc=$?; (( rc )) && r+=("update=failed") || r+=("update=SUCCESS")
+    ulist $GITROOT/a/g26u.git; ku install g26u >/dev/null 2>&1; : > "$(urepo g26u)/.kiwi-repair"; release a g26u v1.1.0
+    o="$(ku list --check --porcelain 2>/dev/null | awk -F'\t' '$1=="g26u"{print $4}')"; [[ $o == partial ]] && r+=("list=partial") || r+=("list=$o")
+    f() { [[ "${r[*]}" == "update=failed list=partial" ]]; }
+    check G26 "${r[*]}" f
+}
+
+t_G27() { # an installed-marker that could not be written is not put in place
+    local r=() d=/tmp/kt-g27 R=/var/lib/kiwi-updater/repos/g27
+    mkdir -p $d; ( cd $d && git init -q && echo a > a && git add a && git commit -qm a ); echo old > $d/.kiwi-installed; chown -R $T $d; chmod 777 /tmp
+    sed -n '/^self_marker()/,/^}/p; /^durable()/,/^}/p' $W/install.sh > /tmp/kt-g27.fn
+    printf 'set -uo pipefail\nCLI_ONLY=0 EUID_=1 SELF_PENDING=()\n. /tmp/kt-g27.fn\nself_marker %s; exit ${#SELF_PENDING[@]}\n' $d > /tmp/kt-g27.sh
+    full bash /tmp/kt-g27.sh >/dev/null 2>&1; [[ $? -eq 0 ]] && r+=("full=old-stays") || r+=("full=EMPTY")
+    runuser -u $T -- bash /tmp/kt-g27.sh >/dev/null 2>&1; [[ $? -eq 1 ]] && r+=("else=written") || r+=("else=NOT")
+    # and doctor sees an empty one of root's, which your side cannot list
+    mkapp a g27 system; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/g27.git > /etc/kiwi-updater/apps.list
+    rootkiwi; kr install g27 >/dev/null 2>&1; : > $R/.kiwi-installed; kr state >/dev/null 2>&1
+    grep -q 'g27.*marker' <<<"$(ku doctor 2>&1)" && r+=("doctor=says") || r+=("doctor=SILENT")
+    f() { [[ "${r[*]}" == "full=old-stays else=written doctor=says" ]]; }
+    check G27 "${r[*]}" f
+}
+
+t_G28() { # what is written has reached the disk before the old one is given up
+    local r=() b=/tmp/kt-g28-bin src=/opt/kt-g28 L=/tmp/kt-g28.log
+    mkdir -p $b; : > $L; chmod 666 $L
+    printf '#!/bin/sh\nfor a; do case "$a" in -*) ;; *) [ -e "$a" ] && echo "$a" >> %s ;; esac; done\nexec %s "$@"\n' $L "$(command -v sync)" > $b/sync; chmod 755 $b/sync
+    rm -rf $src; cp -r $W $src; chown -R $T $src
+    runuser -u $T -- env -i HOME=$TH USER=$T KIWI_GUI=1 PATH=$b:$STUBS:/usr/bin:/bin bash $src/install.sh install </dev/null >/dev/null 2>&1
+    grep -q 'bin/kiwi.kiwi-new$' $L && grep -q 'kiwi_apps.kiwi-new/ui/main.py$' $L && r+=("kiwi=flushed") || r+=("kiwi=NOT")
+    mkapp a g28 user; resign a g28 v1.0.0 $KEYA; ulist $GITROOT/a/g28.git
+    runuser -u $T -- env -i HOME=$TH USER=$T PATH=$b:$STUBS:/usr/bin:/bin bash $K install g28 </dev/null >/dev/null 2>&1
+    grep -q 'signers/g28' $L && r+=("pin=flushed") || r+=("pin=NOT"); grep -q 'g28/.kiwi-installed' $L && r+=("marker=flushed") || r+=("marker=NOT")
+    f() { [[ "${r[*]}" == "kiwi=flushed pin=flushed marker=flushed" ]]; }
+    check G28 "${r[*]}" f; rm -rf $src
+}
+
+t_G29() { # a catalog root registered too is not silently back after it was removed
+    local r=() o u; mkapp a g29 user; mkcat c g29cat $GITROOT/a/g29.git; u="$GITROOT/c/g29cat.git"
+    mkdir -p /etc/kiwi-updater; echo "$u" > /etc/kiwi-updater/catalogs.list; ku catalog add "$u" >/dev/null 2>&1
+    grep -q g29cat $TH/.config/kiwi-updater/catalogs.list 2>/dev/null || { mkdir -p $TH/.config/kiwi-updater; echo "$u" > $TH/.config/kiwi-updater/catalogs.list; chown -R $T $TH/.config; }
+    mkcat c g29two $GITROOT/a/g29.git; echo $GITROOT/c/g29two.git >> $TH/.config/kiwi-updater/catalogs.list
+    [[ "$(ku catalog list --porcelain | grep g29cat | cut -f5)" == "user system" ]] && r+=("list=both") || r+=("list=not-said")
+    o="$(ku catalog remove "$u" 2>&1)"; grep -q -- '--system' <<<"$o" && r+=("remove=says") || r+=("remove=SILENT")
+    [[ "$(ku catalog list --porcelain | grep g29cat | cut -f5)" == system ]] && r+=("then=system") || r+=("then=not-said")
+    f() { [[ "${r[*]}" == "list=both remove=says then=system" ]]; }
+    check G29 "${r[*]}" f
+}
+
+t_G30() { # two at once
+    local r=() o a b L=$TH/.local/share/kiwi-updater/lock bad=0
+    mkapp a g30 user; mkcat c g30cat $GITROOT/a/g30.git
+    for _ in 1 2 3 4 5 6; do
+        rm -rf $TH/.local/share/kiwi-updater; mkdir -p $TH/.config/kiwi-updater; echo $GITROOT/c/g30cat.git > $TH/.config/kiwi-updater/catalogs.list; chown -R $T $TH/.config
+        ku sync >/dev/null 2>&1 & a=$!; ku sync >/dev/null 2>&1 & b=$!
+        wait $a || bad=1; wait $b || bad=1
+    done
+    (( bad )) && r+=("first-sync=COLLIDED") || r+=("first-sync=both")
+    # a listing holds the lock shared: nothing is stale, and nobody is told to delete it
+    printf '%s pid=999999 started=x\n' "$(hostname 2>/dev/null || echo unknown)" > $L; chown $T $L
+    ( exec 8<$L; flock -s 8; sleep 15 ) & a=$!; sleep 0.5
+    o="$(ku doctor 2>&1)"; grep -qi 'remove .*lock' <<<"$o" && r+=("shared=STALE") || r+=("shared=in-use")
+    kill $a 2>/dev/null; pkill -P $a 2>/dev/null; wait $a 2>/dev/null
+    f() { [[ "${r[*]}" == "first-sync=both shared=in-use" ]]; }
+    check G30 "${r[*]}" f
+}
+
+t_G31() { # a pin of root's part is shown where the app is
+    local r=() o; mkapp a g31 system; mkapp a g31b "user system"; mkdir -p /etc/kiwi-updater
+    printf 'https://kiwi.test/a/%s.git ref=v1.0.0\n' g31 g31b > /etc/kiwi-updater/apps.list; rootkiwi; kr install g31 g31b >/dev/null 2>&1
+    ulist https://kiwi.test/a/g31b.git; ku install --user g31b >/dev/null 2>&1
+    ku info --porcelain g31 2>/dev/null | grep -qx 'pinned_system=v1.0.0' && r+=("info=says") || r+=("info=not-said")
+    ku info --porcelain g31b 2>/dev/null | grep -qx 'pinned_system=v1.0.0' && r+=("both=says") || r+=("both=not-said")
+    # one that only root has, and a catalog lists: the listing says so as well
+    mkcat c g31cat https://kiwi.test/a/g31.git; ku catalog add $GITROOT/c/g31cat.git >/dev/null 2>&1
+    [[ "$(ku list --porcelain 2>/dev/null | awk -F'\t' '$1=="g31"{print $14}')" == v1.0.0 ]] && r+=("list=says") || r+=("list=not-said")
+    f() { [[ "${r[*]}" == "info=says both=says list=says" ]]; }
+    check G31 "${r[*]}" f
+}
+
+t_G32() { # a background run that failed for root's part, or reached nothing for days, is in Activity
+    local r=() A=$TH/.local/share/kiwi-updater/activity n
+    mkapp a g32 "user system"; mkdir -p /etc/kiwi-updater; echo https://kiwi.test/a/g32.git > /etc/kiwi-updater/apps.list; echo manual > /etc/kiwi-updater/mode
+    ulist https://kiwi.test/a/g32.git; rootkiwi; kr install g32 >/dev/null 2>&1; ku install --user g32 >/dev/null 2>&1; release a g32 v1.1.0
+    KENV=KIWI_UNATTENDED=1; ku update --all >/dev/null 2>&1; ku update --all >/dev/null 2>&1
+    n="$(awk -F'\t' '$2=="update" && $3=="g32" && $4=="failed"' $A 2>/dev/null | grep -c .)"; [[ $n == 1 ]] && r+=("waiting=once") || r+=("waiting=$n")
+    mv $GITROOT/a/g32.git /tmp/kt-g32-away; printf '%s 9 0\n' "$(( $(date +%s) - 5*86400 ))" > $TH/.local/share/kiwi-updater/unreached; chown $T $TH/.local/share/kiwi-updater/unreached
+    ku update --all >/dev/null 2>&1; ku update --all >/dev/null 2>&1; KENV=
+    n="$(awk -F'\t' '$2=="update" && $4=="failed" && $7 ~ /source/' $A 2>/dev/null | grep -c .)"; [[ $n == 1 ]] && r+=("outage=once") || r+=("outage=$n")
+    f() { [[ "${r[*]}" == "waiting=once outage=once" ]]; }
+    check G32 "${r[*]}" f
+}
+
 
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
          P27 P28 P29 P30 P31 P32 P33 P34 P35 P36 P37 \
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
-         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1; do run $t; done
+         SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1 \
+         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

@@ -193,7 +193,9 @@ the old release stays installed.
 
 An app whose releases were never signed is not followed by the background
 updates; `kiwi update <app>` does it when the user asks. A version the user
-pinned stays at the old address.
+pinned stays at the old address, and so does an entry in a user's own list or
+in another catalog for an app that is not installed yet: there is no key to
+compare then.
 
 Leave the old repository readable (GitHub's archive mode is fine).
 

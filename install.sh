@@ -267,6 +267,11 @@ tag_names_itself() { # dir tag
         [[ "$(sed -n 's/^type //p' <<<"$hdr")" == commit ]]
 }
 
+write_pin() { # file      (the line on stdin): all of it, or the file as it was
+    if cat > "$1.tmp" && [[ -s $1.tmp ]] && chmod 644 "$1.tmp" && durable "$1.tmp" && mv -f "$1.tmp" "$1"; then return 0; fi
+    rm -f "$1.tmp"; echo "error: could not write $1 (is the disk full?)" >&2; return 1
+}
+
 # Before root runs anything from its own clone, the release must be signed by
 # kiwi-updater's key — the one this script carries, or for a fork named in
 # self-url, the keys in a root-owned /etc/kiwi-updater/self-signers. Then root
@@ -304,7 +309,7 @@ verify_own_release() { # tag
     fi
     if [[ ! -s $pin ]]; then
         mkdir -p "$SYS_CONF/signers"; chmod 755 "$SYS_CONF/signers"
-        awk '{ $1 = "kiwi-updater"; print }' "$tmp" > "$pin"; chmod 644 "$pin"
+        awk '{ $1 = "kiwi-updater"; print }' "$tmp" | write_pin "$pin"
     fi
     rm -f "$tmp"
     say "$tag is signed by kiwi-updater's release key"
@@ -335,6 +340,9 @@ has_self_entry() { # list-file -> is any entry a repo called kiwi-updater?
 #     this script has succeeded. Nothing is written here;
 #   - run by hand or by get-kiwi.sh: the marker is prepared here and put in
 #     place when the script ends with success (self_markers_commit).
+durable() { # file...: on the disk before the rename that makes them count (as in bin/kiwi)
+    sync -- "$@" 2>/dev/null || true
+}
 SELF_PENDING=()
 self_marker() { # clone
     [[ -z ${KIWI_SCOPE:-} ]] || return 0
@@ -343,8 +351,11 @@ self_marker() { # clone
     elif [[ ${KIWI_GUI:-} == 1 ]]; then g=1
     # (|| true: no marker yet is the first install, not an error; pipefail is on)
     else g="$(sed -n 's/^gui=//p' "$1/.kiwi-installed" 2>/dev/null | head -1 || true)"; fi
-    { git -C "$1" rev-parse HEAD; [[ $g == 0 || $g == 1 ]] && echo "gui=$g"; true; } > "$1/.kiwi-installed.new" &&
-        SELF_PENDING+=("$1")
+    local h; h="$(git -C "$1" rev-parse HEAD)"
+    [[ $g != 0 && $g != 1 ]] || h+=$'\n'"gui=$g"
+    # one that could not be written (a full disk) does not replace the one that is there
+    if printf '%s\n' "$h" > "$1/.kiwi-installed.new" && durable "$1/.kiwi-installed.new"; then SELF_PENDING+=("$1")
+    else rm -f "$1/.kiwi-installed.new"; echo "error: could not write in $1 (is the disk full?)" >&2; return 1; fi
 }
 self_markers_commit() { # exit status of the script
     local d
@@ -395,7 +406,13 @@ put_dir() { # source target
     STAGED+=("$2")
 }
 activate() {
-    local t
+    local t f new=()
+    # After a power cut a renamed file that had not reached the disk can be
+    # empty, and an empty kiwi runs, does nothing and reports success.
+    for t in ${STAGED[@]+"${STAGED[@]}"}; do
+        while IFS= read -r -d '' f; do new+=("$f"); done < <(find "$t.kiwi-new" -type f -print0)
+    done
+    (( ! ${#new[@]} )) || durable "${new[@]}"
     for t in ${STAGED[@]+"${STAGED[@]}"}; do
         rm -rf "$t.kiwi-old"
         if [[ -d $t.kiwi-new ]]; then
@@ -547,8 +564,7 @@ pin_default_catalog() { # signers dir
     local f; f="$1/catalogs/$(basename "${DEFAULT_CATALOG%.git}")"
     if [[ ! -s $f ]]; then
         mkdir -p "$1/catalogs"; chmod 755 "$1" "$1/catalogs"
-        awk '{ $1 = "catalog-kiwi-catalog"; print }' <<<"$KIWI_SIGNER" > "$f"
-        chmod 644 "$f"
+        awk '{ $1 = "catalog-kiwi-catalog"; print }' <<<"$KIWI_SIGNER" | write_pin "$f"
     fi
     # The key holds from the first fetch (scan finding 5). kiwi enforces a
     # catalog's key once <pin>.signed is there, and wrote that file when it
@@ -573,8 +589,7 @@ user_install() {
     origin="$(git -C "$SRC" remote get-url origin 2>/dev/null || true)"
     if { [[ ${origin%.git} == "${CANONICAL_URL%.git}" ]] || (( FROM_COPY )); } && [[ ! -s $own_pin ]]; then
         mkdir -p "$(dirname "$own_pin")"
-        awk '{ $1 = "kiwi-updater"; print }' <<<"$KIWI_SIGNER" > "$own_pin"
-        chmod 644 "$own_pin"
+        awk '{ $1 = "kiwi-updater"; print }' <<<"$KIWI_SIGNER" | write_pin "$own_pin"
     fi
     pin_default_catalog "${XDG_CONFIG_HOME:-$HOME/.config}/kiwi-updater/signers"
     # for app authors: signed releases in two commands (docs/signing.md)
@@ -740,8 +755,23 @@ polkit_rules_ok() {
     [[ "$(printf '%s\n0.106\n' "$v" | sort -V | head -1)" == 0.106 ]]
 }
 
+# How root's part was set up. From a file that was cut off an empty mode was
+# read, and that ended as auto: the passwordless helper on a machine that had
+# asked for manual. Then what is installed says it (bin/kiwi: system_mode).
+mode_now() {
+    local m=""
+    [[ -e $SYS_CONF/mode ]] || { echo auto; return 0; }
+    read -r m 2>/dev/null < "$SYS_CONF/mode" || true
+    case "$m" in
+        auto|manual|timer) echo "$m" ;;
+        *) if [[ -e /usr/local/libexec/kiwi-system-update ]]; then echo auto
+           elif [[ -e $SYS_UNIT_DIR/kiwi-updater-root.timer ]]; then echo timer
+           else echo manual; fi ;;
+    esac
+}
+
 root_install() {
-    local mode="${SYSTEM_MODE:-$(cat "$SYS_CONF/mode" 2>/dev/null || echo auto)}" grp=""
+    local mode grp=""; mode="${SYSTEM_MODE:-$(mode_now)}"
     if [[ $mode == auto ]] && ! command -v pkexec >/dev/null 2>&1; then
         # openSUSE ships pkexec as its own package, not installed by default;
         # offer it where someone can answer, as kiwi does for app packages
@@ -799,7 +829,9 @@ root_install() {
 
     mkdir -p "$SYS_CONF" "$SYS_DATA/repos"
     chmod 755 "$SYS_DATA" "$SYS_DATA/repos"
-    printf '%s\n' "$mode" > "$SYS_CONF/mode"; chmod 644 "$SYS_CONF/mode"
+    printf '%s\n' "$mode" > "$SYS_CONF/mode.kiwi-new" && chmod 644 "$SYS_CONF/mode.kiwi-new" &&
+        durable "$SYS_CONF/mode.kiwi-new" && mv -fT "$SYS_CONF/mode.kiwi-new" "$SYS_CONF/mode" ||
+        { echo "error: could not write $SYS_CONF/mode (is the disk full?)" >&2; return 1; }
     seed_list "$SYS_CONF/apps.list"     "kiwi system apps — installed as root; options: branch=<b> ref=<tag>"
     seed_catalogs "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
     pin_default_catalog "$SYS_CONF/signers"
@@ -884,7 +916,7 @@ root_uninstall() {
 # GNU tools first (PORTPLAN K5/P2): the root phase relies on realpath -e/-m and
 # find -uid, which BusyBox (Alpine's default) does not have.
 if ! { realpath -e / >/dev/null 2>&1 && realpath -m /nope >/dev/null 2>&1 &&
-       find / -maxdepth 0 -uid 0 >/dev/null 2>&1 && flock -w 0 / true 2>/dev/null; }; then
+       find / -maxdepth 0 -uid 0 >/dev/null 2>&1 && { flock -s -E 99 -w 0 / true 2>/dev/null || (( $? == 99 )); }; }; then
     echo "error: kiwi needs the GNU versions of realpath, flock and find (BusyBox has too few options):" >&2
     echo "  $(bash "$SRC/bin/kiwi" pkg-hint gnu-tools 2>/dev/null || echo 'install coreutils util-linux findutils')" >&2
     exit 1

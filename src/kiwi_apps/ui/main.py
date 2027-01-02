@@ -717,7 +717,8 @@ def write_auto_deps(kiwi, key, keys, run=subprocess.run):
 
 
 def read_catalogs(kiwi, run=subprocess.run):
-    """`kiwi catalog list` -> ([(name, url, count, description)], error)."""
+    """`kiwi catalog list` -> ([(name, url, count, description, who
+    registered it: "user", "system" or both)], error)."""
     try:
         p = run([kiwi, "catalog", "list", "--porcelain"], capture_output=True, text=True,
                 stdin=subprocess.DEVNULL, timeout=60)
@@ -730,8 +731,39 @@ def read_catalogs(kiwi, run=subprocess.run):
     for line in (p.stdout or "").splitlines():
         f = line.split("\t")
         if len(f) >= 2:
-            rows.append((f[0], f[1], f[2] if len(f) > 2 else "?", f[3] if len(f) > 3 else ""))
+            rows.append((f[0], f[1], f[2] if len(f) > 2 else "?", f[3] if len(f) > 3 else "",
+                         f[4] if len(f) > 4 else "user"))
     return rows, None
+
+
+def catalog_removal(url, who):
+    """The command that removes a catalog: your entry, or root's when that is
+    the only one. kiwi then says what is left."""
+    return ["catalog", "remove"] + ([] if "user" in who.split() else ["--system"]) + ["--", url]
+
+
+def pin_commands(name, ref, installed, pinned="", pinned_system=""):
+    """The commands that pin an app to ref (unpin: ""). Each part follows its
+    own list: a pin of yours does not hold the root part."""
+    parts = installed.split() or ["user"]
+    if not ref:
+        return ([["unpin", "--", name]] if pinned or not pinned_system else []) + (
+            [["unpin", "--system", "--", name]] if pinned_system else [])
+    return ([["pin", "--", name, ref]] if "user" in parts else []) + (
+        [["pin", "--system", "--", name, ref]] if "system" in parts else [])
+
+
+def pinned_text(pinned, pinned_system, installed):
+    """What the app's page says about its pins; "" when it has none."""
+    both = len(installed.split()) > 1
+    if "system" not in installed.split():
+        pinned_system = ""
+    if not (pinned or pinned_system):
+        return ""
+    if not both or pinned == pinned_system:
+        return "held at %s" % (pinned_system or pinned)
+    return "your part %s, root's part %s" % tuple(
+        "held at %s" % p if p else "follows its releases" for p in (pinned, pinned_system))
 
 
 # How a name reads as a title when the app's manifest has none (TITLE=)
@@ -1436,10 +1468,10 @@ class AppPage(Gtk.Box):
         g = Adw.PreferencesGroup(
             title="Updates",
             description="Pinned apps are left alone by updates until you unpin them.")
-        pinned = info.get("pinned", "")
+        self._pins = (info.get("pinned", ""), info.get("pinned_system", ""))
+        pinned = pinned_text(*self._pins, self.app["installed_scopes"])
         if pinned:
-            r = Adw.ActionRow(title="Pinned",
-                              subtitle=esc("held at %s" % pinned))
+            r = Adw.ActionRow(title="Pinned", subtitle=esc(pinned))
             b = Gtk.Button(label="Unpin", valign=Gtk.Align.CENTER)
             b.add_css_class("flat")
             b.connect("clicked", lambda *_: self._pin(""))
@@ -1453,8 +1485,8 @@ class AppPage(Gtk.Box):
         return g
 
     def _pin(self, ref):
-        name = self.app["name"]
-        self.win.run_cli(["pin", "--", name, ref] if ref else ["unpin", "--", name])
+        for c in pin_commands(self.app["name"], ref, self.app["installed_scopes"], *self._pins):
+            self.win.run_cli(c)
 
     # ---- what is about to run -------------------------------------------
     def _inspect_group(self, info):
@@ -1658,7 +1690,7 @@ class AppPage(Gtk.Box):
                 # stripped of its code blocks and tables and flattened into one
                 # dim paragraph.
                 g = Adw.PreferencesGroup(title="Read me")
-                e = Adw.ExpanderRow(title=os.path.basename(about),
+                e = Adw.ExpanderRow(title=esc(os.path.basename(about)),
                                     subtitle="the project's own README")
                 body = markdown_widget(text)
                 body.set_margin_top(12)
@@ -1759,7 +1791,7 @@ class Sources(Adw.PreferencesPage):
             self.group.add(r)
             self._rows.append(r)
 
-    def _row(self, name, url, count, desc):
+    def _row(self, name, url, count, desc, who="user"):
         row = Adw.ActionRow(title=esc(name))
         row.set_subtitle(esc("%s app(s)  ·  %s" % (count, desc or url)))
         row.set_subtitle_lines(2)
@@ -1767,7 +1799,7 @@ class Sources(Adw.PreferencesPage):
                         valign=Gtk.Align.CENTER, tooltip_text="Remove this catalog")
         rm.add_css_class("flat")
         rm.add_css_class("error")
-        rm.connect("clicked", lambda *_: self._remove(url, name))
+        rm.connect("clicked", lambda *_: self._remove(url, name, who))
         row.add_suffix(rm)
         return row
 
@@ -1777,16 +1809,20 @@ class Sources(Adw.PreferencesPage):
         self.entry.set_text("")
         self.win.run_catalog(["catalog", "add", "--", url], self)
 
-    def _remove(self, url, name):
+    def _remove(self, url, name, who="user"):
+        more = {"system": "It is registered for root, so you will be asked to authenticate.",
+                "user system": "It is registered for root too, which goes on updating root parts from it. "
+                               "If it stays in this list, remove it once more to remove it there."}.get(who, "")
         dlg = Adw.AlertDialog(
             heading="Remove %s?" % name,
             body="Its apps disappear from the list. Anything already installed "
-                 "stays until you uninstall it.")
+                 "stays until you uninstall it, and gets no more updates from it."
+                 + ("\n\n" + more if more else ""))
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("remove", "Remove")
         dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
         dlg.connect("response", lambda _d, r: r == "remove"
-                    and self.win.run_catalog(["catalog", "remove", "--", url], self))
+                    and self.win.run_catalog(catalog_removal(url, who), self))
         dlg.present(self)
 
 
@@ -2998,6 +3034,23 @@ class Window(Adw.ApplicationWindow):
         # root access?" is then about one release, not about a name.
         self._asking -= set(names)
         shown = shown or {}
+        # Without the release there is nothing to ask about, and the install
+        # would run whichever there is by then.
+        blind = [name for name, *_ in apps if "system" not in shown.get(name, {})]
+        if blind:
+            if not self.busy:
+                self.title.set_subtitle("")
+            dlg = Adw.AlertDialog(
+                heading="Could not look up the release",
+                body="kiwi could not find out which release of %s root would install, so nothing was "
+                     "installed. Is the source reachable?" % ", ".join(blind))
+            dlg.add_response("cancel", "Close")
+            dlg.add_response("again", "Try Again")
+            dlg.set_response_appearance("again", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_close_response("cancel")
+            dlg.connect("response", lambda _d, r: r == "again" and self.run_action(verb, names))
+            dlg.present(self)
+            return False
         expect = expect_args({**also_expected(shown), **shown})
         parts, unknown = [], []
         for name, url, origin, known, reason in apps:

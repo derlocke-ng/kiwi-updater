@@ -3209,6 +3209,102 @@ t_G32() { # a background run that failed for root's part, or reached nothing for
     check G32 "${r[*]}" f
 }
 
+t_G33() { # a git lock that a killed run left does not stop updates for good
+    local r=() l d rc n=1 c
+    mkapp a g33 user; mkcat c g33cat $GITROOT/a/g33.git; ku catalog add $GITROOT/c/g33cat.git >/dev/null 2>&1; ku install g33 >/dev/null 2>&1; d="$(urepo g33)/.git"
+    for l in index shallow packed-refs HEAD config refs/tags/v1.@.0; do
+        l="${l/@/$n}"; n=$((n+1)); release a g33 v1.$((n-1)).0
+        mkdir -p "$(dirname "$d/$l")"; : > "$d/$l.lock"; chown -R $T "$d"; touch -d '-1 hour' "$d/$l.lock"
+        ku update --all >/dev/null 2>&1; rc=$?
+        [[ "$(head -1 "${d%/.git}/.kiwi-installed")" == "$(git -C /tmp/kt-work-a-g33 rev-parse "v1.$((n-1)).0^{commit}")" ]] || r+=("$l=STUCK(rc$rc)")
+        rm -f "$d/$l.lock"; ku update --all >/dev/null 2>&1
+    done
+    (( ${#r[@]} )) || r+=("locks=cleared")
+    c=$TH/.local/share/kiwi-updater/catalogs/g33cat; : > $c/.git/index.lock; chown $T $c/.git/index.lock; touch -d '-1 hour' $c/.git/index.lock
+    mkapp a g33new user; ( cd /tmp/kt-cat-c-g33cat && echo $GITROOT/a/g33new.git >> apps.list && git commit -qam more && git push -q $GITROOT/c/g33cat.git HEAD:main )
+    ku sync >/dev/null 2>&1; grep -q g33new $c/apps.list && r+=("catalog=cleared") || r+=("catalog=STUCK")
+    # one that is in use now is somebody's
+    : > $d/index.lock; chown $T $d/index.lock; release a g33 v1.9.0; ku update --all >/dev/null 2>&1; [[ -e $d/index.lock ]] && r+=("in-use=left") || r+=("in-use=REMOVED")
+    # and the app can still be removed
+    touch -d '-1 hour' $d/index.lock; git -C "${d%/.git}" -c safe.directory='*' rev-parse HEAD > /dev/null; ku uninstall g33 >/dev/null 2>&1; [[ ! -e $d ]] && r+=("uninstall=ok") || r+=("uninstall=STUCK")
+    f() { [[ "${r[*]}" == "locks=cleared catalog=cleared in-use=left uninstall=ok" ]]; }
+    check G33 "${r[*]}" f
+}
+
+t_G34() { # a pin that cannot be written is not a pin: nothing goes on as if it were
+    local r=() u=https://kiwi.test p=$TH/.config/kiwi-updater/signers c=$TH/.local/share/kiwi-updater/catalogs/g34cat h o
+    at() { [[ "$(head -1 "$(urepo $1)/.kiwi-installed" 2>/dev/null)" == "$(git -C /tmp/kt-work-a-$1 rev-parse "$2^{commit}")" ]]; }
+    mkapp a g34 user; resign a g34 v1.0.0 $KEYA; mkapp a g34b user; resign a g34b v1.0.0 $KEYA
+    mvcat c g34cat $KEYA "" $u/a/g34.git $u/a/g34b.git; ku catalog add $u/c/g34cat.git >/dev/null 2>&1; ku install g34 >/dev/null 2>&1
+    [[ -s $p/g34 && -s $p/catalogs/g34cat ]] || r+=(SETUP)
+    : > $p/g34; : > $p/catalogs/g34cat; chown root: $p $p/catalogs; chmod 755 $p $p/catalogs      # nothing can be written there
+    release a g34 v1.1.0; o="$(ku update g34 2>&1)"
+    at g34 v1.0.0 && r+=("unsigned=refused") || r+=("unsigned=UPDATED")
+    grep -q 'trusting releases' <<<"$o" && r+=("said=TRUSTING") || r+=("said=not")
+    o="$(ku install g34b 2>&1)"; [[ ! -e "$(urepo g34b)/.kiwi-installed" ]] && r+=("first=refused") || r+=("first=INSTALLED")
+    grep -q 'trusting releases' <<<"$o" && r+=("said=TRUSTING") || r+=("said=not")
+    # a catalog: its lost pin, and its first signed commit
+    h="$(git -C $c rev-parse HEAD)"; ( cd /tmp/kt-cat-c-g34cat && echo x > y && git add -A && git commit -qm unsigned && git push -q $GITROOT/c/g34cat.git HEAD:main )
+    ku sync >/dev/null 2>&1; [[ "$(git -C $c rev-parse HEAD)" == "$h" ]] && r+=("catalog=kept") || r+=("catalog=FOLLOWED")
+    rm -f $p/catalogs/g34cat $p/catalogs/g34cat.signed; mvcat c g34cat $KEYB "A=1" $u/a/g34.git
+    o="$(ku sync 2>&1)"; grep -q 'trusting commits' <<<"$o" && r+=("catalog-said=TRUSTING") || r+=("catalog-said=not")
+    [[ -z "$(find $p -name '*.tmp')" ]] && r+=("left=none") || r+=("left=TMP")
+    # and with a disk that takes files but no data
+    rm -rf /tmp/kt-g34; mkdir /tmp/kt-g34; sed -n '/^pin_signer()/,/^}/p; /^pin_catalog()/,/^}/p; /^durable()/,/^}/p' $K > /tmp/kt-g34/fn; : > /tmp/kt-g34/app; : > /tmp/kt-g34/cat; chown -R $T /tmp/kt-g34
+    printf 'set -uo pipefail\nsigners_dir() { echo /tmp/kt-g34; }; warn() { :; }; info() { :; }; key_fp() { :; }\n. /tmp/kt-g34/fn\npin_signer user app "a b" c && exit 1; pin_catalog /tmp/kt-g34/cat cat "a b" && exit 1; exit 0\n' > /tmp/kt-g34/t.sh
+    full bash /tmp/kt-g34/t.sh >/dev/null 2>&1 && [[ -z "$(find /tmp/kt-g34 -name '*.tmp')" ]] && r+=("full=says") || r+=("full=SILENT")
+    # a damaged pin can be forgotten
+    chown -R $T: $p; echo garbage > $p/g34; ku trust g34 >/dev/null 2>&1; [[ ! -e $p/g34 ]] && r+=("damaged=forgotten") || r+=("damaged=STUCK")
+    echo garbage > $p/catalogs/g34cat; ku catalog trust g34cat >/dev/null 2>&1; [[ ! -e $p/catalogs/g34cat ]] && r+=("damaged-catalog=forgotten") || r+=("damaged-catalog=STUCK")
+    f() { [[ "${r[*]}" == "unsigned=refused said=not first=refused said=not catalog=kept catalog-said=not left=none full=says damaged=forgotten damaged-catalog=forgotten" ]]; }
+    check G34 "${r[*]}" f
+}
+
+t_G35() { # smaller things of the second look at 3.6.5
+    local r=() u=https://kiwi.test o n b=/tmp/kt-g35-bin S=/var/lib/kiwi-updater/state A=$TH/.local/share/kiwi-updater/activity
+    # the settings are never unreadable, also not between two steps
+    mkdir -p $b; printf '#!/bin/sh\nstat -c %%a "$2" >> /tmp/kt-g35.modes; exec %s "$@"\n' "$(command -v mv)" > $b/mv; chmod 755 $b/mv; : > /tmp/kt-g35.modes; chmod 666 /tmp/kt-g35.modes
+    runuser -u $T -- env -i HOME=$TH USER=$T PATH=$b:$STUBS:/usr/bin:/bin bash $K config auto-deps no >/dev/null 2>&1; [[ "$(sort -u /tmp/kt-g35.modes)" == 644 ]] && r+=("config=mode-first") || r+=("config=MODE-AFTER")
+    # root's catalog written another way: its apps stay listed, and that is said
+    mkapp a g35 user; mkcat c g35cat $GITROOT/a/g35.git; rootkiwi; mkdir -p /etc/kiwi-updater; ku catalog add $u/c/g35cat.git >/dev/null 2>&1; echo $u/c/g35cat/ >> /etc/kiwi-updater/catalogs.list
+    o="$(ku catalog remove $u/c/g35cat.git 2>&1)"; grep -q 'its apps stay listed' <<<"$o" && r+=("remove=says") || r+=("remove=SILENT")
+    # a mode file that cannot be written leaves nothing behind
+    rm -rf /tmp/kt-g35-c; mkdir /tmp/kt-g35-c; chown $T /tmp/kt-g35-c
+    { echo 'set -uo pipefail; SYS_CONF=/tmp/kt-g35-c mode=auto'; sed -n '/^durable()/,/^}/p' $W/install.sh; echo 'w() {'; sed -n '/mode.kiwi-new" && chmod/,/return 1; }/p' $W/install.sh; echo '}; w && exit 9; exit 0'; } > /tmp/kt-g35.sh
+    full bash /tmp/kt-g35.sh >/dev/null 2>&1; [[ $? == 0 && -z "$(ls -A /tmp/kt-g35-c)" ]] && r+=("mode=clean") || r+=("mode=LEFT")
+    # timer mode: what you started yourself and root did not do is in Activity; the timer's waiting is not
+    mkapp a g35s system; mkdir -p /etc/kiwi-updater; echo $u/a/g35s.git >> /etc/kiwi-updater/apps.list; echo timer > /etc/kiwi-updater/mode
+    kr install g35s >/dev/null 2>&1; release a g35s v1.1.0; rm -f $A
+    KENV="KIWI_UNATTENDED=1" ku update g35s >/dev/null 2>&1; n="$(grep -c g35s $A 2>/dev/null)"; [[ ${n:-0} == 0 ]] && r+=("timer=quiet") || r+=("timer=$n")
+    ku update g35s >/dev/null 2>&1; grep -q $'update\tg35s\tfailed' $A 2>/dev/null && r+=("you=said") || r+=("you=SILENT")
+    # an app only root has follows its new address also without root's list of what it has
+    MVSCOPES=system mvrepo old g35m 1.0.0 $KEYA; mvcat c g35cat $KEYA "" $u/old/g35m.git; ku catalog add $u/c/g35cat.git >/dev/null 2>&1; : > /etc/kiwi-updater/catalogs.list; echo $u/old/g35m.git >> /etc/kiwi-updater/apps.list; kr install g35m >/dev/null 2>&1
+    MVSCOPES=system mvrepo new g35n 1.1.0 $KEYA; mvcat c g35cat $KEYA "" "$u/new/g35n.git was=$u/old/g35m.git"; ulist $u/old/g35m.git; ku sync >/dev/null 2>&1
+    w() { ku list --porcelain --no-sync 2>/dev/null | grep -o "$u/[a-z]*/g35[mn]" | sort -u | xargs; }
+    n="$(w)"; rm -f $S; o="$(w)"; [[ -e /var/lib/kiwi-updater/repos/g35m/.kiwi-installed && $n == "$u/new/g35n" && $o == "$n" ]] && r+=("no-state=same") || r+=("no-state=DIFFERS($n,$o)")
+    f() { [[ "${r[*]}" == "config=mode-first remove=says mode=clean timer=quiet you=said no-state=same" ]]; }
+    check G35 "${r[*]}" f
+}
+
+t_G36() { # a kiwi whose own clone is stuck on a git lock gets out by installing again
+    local r=() w=/tmp/kt-g36 s=$ROOTGIT/kiwi-updater.git c=/var/lib/kiwi-updater/repos/kiwi-updater
+    rm -rf $w; cp -r $W $w; mkdir -p $ROOTGIT /etc/kiwi-updater; chmod 777 /tmp
+    ( cd $w && rm -rf .git && git init -q && git add -A && git commit -qm base && git -c gpg.format=ssh -c user.signingkey=$KEYA tag -s v8.0.0 -m v8.0.0 && git clone -q --bare . $s )
+    chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT; git config --system --add safe.directory '*'
+    echo $s > /etc/kiwi-updater/self-url; echo "t namespaces=\"git\" $(cut -d' ' -f1,2 $KEYA.pub)" > /etc/kiwi-updater/self-signers; chmod -R go-w /etc/kiwi-updater
+    cp $W/get-kiwi.sh /tmp/kt-g36-get.sh; chmod 644 /tmp/kt-g36-get.sh
+    you() { runuser -u $T -- env -i HOME=$TH KIWI_REPO=$s PATH=$STUBS:/usr/bin:/bin bash /tmp/kt-g36-get.sh --minimal --cli-only </dev/null >/dev/null 2>&1; }
+    root() { env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $w/install.sh install --with-system=manual </dev/null >/dev/null 2>&1; }
+    tag() { git -C "$1" describe --tags --exact-match HEAD 2>/dev/null; }
+    you; root; r+=("first=$(tag "$(urepo kiwi-updater)"),$(tag $c)")
+    ( cd $w && echo y > NEWFILE && git add -A && git commit -qm n && git -c gpg.format=ssh -c user.signingkey=$KEYA tag -s v9.0.0 -m v9.0.0 && git push -q $s HEAD:main v9.0.0 ); chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT
+    : > "$(urepo kiwi-updater)/.git/index.lock"; : > $c/.git/index.lock; touch -d '-1 hour' "$(urepo kiwi-updater)/.git/index.lock" $c/.git/index.lock
+    you; root; r+=("again=$(tag "$(urepo kiwi-updater)"),$(tag $c)")
+    git config --system --unset-all safe.directory
+    f() { [[ "${r[*]}" == "first=v8.0.0,v8.0.0 again=v9.0.0,v9.0.0" ]]; }
+    check G36 "${r[*]}" f
+}
+
 
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
@@ -3216,7 +3312,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
          SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1 \
-         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32; do run $t; done
+         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33 G34 G35 G36; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

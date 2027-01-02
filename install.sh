@@ -230,6 +230,8 @@ root_from_own_clone() {
         root_owned_chain "$ROOT_CLONE" ||
             { echo "error: $ROOT_CLONE is not root-owned all the way up — refusing to use it" >&2; exit 1; }
         url="$(git -C "$ROOT_CLONE" remote get-url origin 2>/dev/null || true)"
+        # locks of a git that was killed, as in get-kiwi.sh
+        find "$ROOT_CLONE/.git" -path "$ROOT_CLONE/.git/objects" -prune -o -type f -name '*.lock' -mmin +2 -exec rm -f {} + || true
         (( FROM_COPY )) || rgit -C "$ROOT_CLONE" fetch --quiet --tags origin
     elif (( FROM_COPY )); then
         # The release comes from a copy on this machine that only root can
@@ -831,7 +833,7 @@ root_install() {
     chmod 755 "$SYS_DATA" "$SYS_DATA/repos"
     printf '%s\n' "$mode" > "$SYS_CONF/mode.kiwi-new" && chmod 644 "$SYS_CONF/mode.kiwi-new" &&
         durable "$SYS_CONF/mode.kiwi-new" && mv -fT "$SYS_CONF/mode.kiwi-new" "$SYS_CONF/mode" ||
-        { echo "error: could not write $SYS_CONF/mode (is the disk full?)" >&2; return 1; }
+        { rm -f "$SYS_CONF/mode.kiwi-new"; echo "error: could not write $SYS_CONF/mode (is the disk full?)" >&2; return 1; }
     seed_list "$SYS_CONF/apps.list"     "kiwi system apps — installed as root; options: branch=<b> ref=<tag>"
     seed_catalogs "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
     pin_default_catalog "$SYS_CONF/signers"

@@ -3209,6 +3209,28 @@ t_G32() { # a background run that failed for root's part, or reached nothing for
     check G32 "${r[*]}" f
 }
 
+t_G33() { # a git lock that a killed run left does not stop updates for good
+    local r=() l d rc n=1 c
+    mkapp a g33 user; mkcat c g33cat $GITROOT/a/g33.git; ku catalog add $GITROOT/c/g33cat.git >/dev/null 2>&1; ku install g33 >/dev/null 2>&1; d="$(urepo g33)/.git"
+    for l in index shallow packed-refs HEAD config refs/tags/v1.@.0; do
+        l="${l/@/$n}"; n=$((n+1)); release a g33 v1.$((n-1)).0
+        mkdir -p "$(dirname "$d/$l")"; : > "$d/$l.lock"; chown -R $T "$d"; touch -d '-1 hour' "$d/$l.lock"
+        ku update --all >/dev/null 2>&1; rc=$?
+        [[ "$(head -1 "${d%/.git}/.kiwi-installed")" == "$(git -C /tmp/kt-work-a-g33 rev-parse "v1.$((n-1)).0^{commit}")" ]] || r+=("$l=STUCK(rc$rc)")
+        rm -f "$d/$l.lock"; ku update --all >/dev/null 2>&1
+    done
+    (( ${#r[@]} )) || r+=("locks=cleared")
+    c=$TH/.local/share/kiwi-updater/catalogs/g33cat; : > $c/.git/index.lock; chown $T $c/.git/index.lock; touch -d '-1 hour' $c/.git/index.lock
+    mkapp a g33new user; ( cd /tmp/kt-cat-c-g33cat && echo $GITROOT/a/g33new.git >> apps.list && git commit -qam more && git push -q $GITROOT/c/g33cat.git HEAD:main )
+    ku sync >/dev/null 2>&1; grep -q g33new $c/apps.list && r+=("catalog=cleared") || r+=("catalog=STUCK")
+    # one that is in use now is somebody's
+    : > $d/index.lock; chown $T $d/index.lock; release a g33 v1.9.0; ku update --all >/dev/null 2>&1; [[ -e $d/index.lock ]] && r+=("in-use=left") || r+=("in-use=REMOVED")
+    # and the app can still be removed
+    touch -d '-1 hour' $d/index.lock; git -C "${d%/.git}" -c safe.directory='*' rev-parse HEAD > /dev/null; ku uninstall g33 >/dev/null 2>&1; [[ ! -e $d ]] && r+=("uninstall=ok") || r+=("uninstall=STUCK")
+    f() { [[ "${r[*]}" == "locks=cleared catalog=cleared in-use=left uninstall=ok" ]]; }
+    check G33 "${r[*]}" f
+}
+
 
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
@@ -3216,7 +3238,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
          SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1 \
-         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32; do run $t; done
+         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

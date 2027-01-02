@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.5 — 2027-01-02
+## 3.6.5 — unreleased
 
 Hardening after a review of the whole program: what was found is checked with
 a test each.
@@ -19,6 +19,9 @@ a test each.
 - An update that was killed while the old files were being put back is
   repaired by the next update. `kiwi list --check` no longer hides that an app
   needs repair, and `kiwi update` no longer calls its root part up to date.
+- An update that was killed while git was writing could stop all later updates
+  of that app or catalog, while every background run ended as a success. kiwi
+  now removes the lock git left behind.
 - A cut-off `/etc/kiwi-updater/mode` no longer changes how root's part works.
 
 **Two at once**

@@ -208,7 +208,8 @@ The gear button opens Preferences:
   one of the kiwi-icons colourways and styles, or an icon of your own: put a
   PNG or SVG file in `~/.config/kiwi-updater/icons/` (the folder button opens
   it) and open Preferences again. Updates of kiwi keep your choice.
-- **Window**: Kiwi Apps keeps its size when you close it; Reset goes back to
+- **Window**: when you close it while it works, Kiwi Apps finishes that work
+  first. It keeps its size; Reset goes back to
   the default size. "Show output while working" is on by default; switched
   off, a job shows only the strip with the kiwi, and kiwi's output opens by
   itself if the job fails. The output button in the header opens it at any

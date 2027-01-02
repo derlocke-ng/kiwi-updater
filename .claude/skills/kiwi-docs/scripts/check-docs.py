@@ -17,6 +17,8 @@ import unicodedata
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# pages the site leaves out (docs-sources.yml in kiwi-network): they may be long
+DEVELOPERS = re.compile(r"^design/|(^|/)(ROADMAP|TODO|architecture|decisions|detection-notes|development|stores|testing-hardware)\.md$")
 UPSTREAM_VERSION = ("https://raw.githubusercontent.com/derlocke-ng/kiwi-network/main/"
                     "plugins/kiwi-docs/skills/kiwi-docs/VERSION")
 LANGS = ("de", "fr", "es", "it", "nl", "pl", "pt")
@@ -113,8 +115,17 @@ def links(text):
             yield n, False, m.group(1)
 
 
+REPO = None     # the checked repository, as it really lies (set in main)
+
+
 def read(path):
-    with open(path, encoding="utf-8") as f:
+    """A file of the repository. A symbolic link in it may lead anywhere on this computer, and what the checker says of a
+    page quotes it: one that leaves the repository is an error, and is not read."""
+    real = os.path.realpath(path)
+    if REPO and os.path.commonpath([real, REPO]) != REPO:
+        err(os.path.relpath(path), "a symbolic link that leaves the repository; it is not read")
+        return ""
+    with open(real, encoding="utf-8") as f:
         return f.read()
 
 
@@ -272,6 +283,9 @@ def check_docs(repo):
         check_links(path, text, docs, "docs/")
         if p not in trans:
             check_style(path, text)
+            words = len(re.sub(r"```.*?```", "", text, flags=re.S).split())
+            if words > 1500 and not DEVELOPERS.search(p) and p != "README.md":
+                warn("docs/" + p, f"{words} words; a page for users has one task and under about 1,200 (docs-folder.md)")
     idx = os.path.join(docs, "README.md")
     if os.path.exists(idx) and listed:
         targets = {os.path.normpath(u.split("#")[0]) for _, _, u in links(read(idx)) if not re.match(r"^[a-z]+:", u)}
@@ -317,11 +331,13 @@ def check_upstream():
 
 
 def main(argv):
+    global REPO
     args = [a for a in argv if not a.startswith("--")]
     repo = os.path.abspath(args[0] if args else ".")
     if not os.path.isdir(repo):
         print(f"not a folder: {repo}")
         return 2
+    REPO = os.path.realpath(repo)
     cwd = os.getcwd()
     os.chdir(repo)
     if "--docs-only" not in argv:

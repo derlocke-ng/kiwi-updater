@@ -27,6 +27,8 @@ jobs:
         run: bash tests/gui-jobs.sh
       - name: Kiwi Apps' window, on a virtual display
         run: bash tests/gui-window.sh
+      - name: Kiwi Apps finishes its work when the window is closed
+        run: bash tests/gui-close.sh
       - name: release gate — version agrees, scripts executable in git
         run: bash tests/check-version.sh
 

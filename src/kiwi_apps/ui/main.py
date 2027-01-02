@@ -2064,6 +2064,8 @@ class Window(Adw.ApplicationWindow):
         self.acting = False      # a queued job is running
         self.refreshing = False  # list --check is running
         self._refresh_wanted = False
+        self._left_ok = True     # every job since the window was closed went well
+        self.connect("close-request", self._on_close)
         self._auto_refresh = None        # GLib source of the periodic check
         self._active_names = []  # the names the running action is about
         self._btns = {}          # app name -> its buttons on screen
@@ -3197,12 +3199,28 @@ class Window(Adw.ApplicationWindow):
             return
         self._next_job()
 
+    def _on_close(self, *_):
+        """Closing the window ended the app: what was queued never ran, and the
+        running kiwi was cut off at the next line it printed. The window is
+        hidden instead until the queue is empty; opening Kiwi Apps again brings
+        it back."""
+        if not (self.acting or self.queue):
+            return False
+        self._left_ok = True
+        self.set_visible(False)
+        return True
+
     def _next_job(self):
         if self.acting or self.refreshing:
             return False
         if not self.queue:
             self._active_names = []
             self.set_busy(False, "")
+            if not self.get_visible():       # closed while it worked
+                if self._left_ok:
+                    self.destroy()
+                    return False
+                self.present()   # a failure is shown
             if self._refresh_wanted:
                 self.refresh()   # once, after the whole batch
             return False
@@ -3281,6 +3299,7 @@ class Window(Adw.ApplicationWindow):
 
     def _job_done(self, rc, after):
         self.acting = False
+        self._left_ok = self._left_ok and rc == 0
         self._job_end(rc)
         after(rc)
         self._refresh_wanted = True

@@ -189,7 +189,23 @@ check("setting: a write that failed without a word is still an error", v == "ask
 v, e = main.write_auto_deps("kiwi", "no", KEYS, Kiwi("ask", 0, False))
 check("setting: a write that did not stick is an error", v == "ask" and bool(e))
 check("catalogs: rows", main.read_catalogs("kiwi", lambda *a, **k: P(0, "N\tU\t3\tD\nbad\nN2\tU2\n"))
-      == ([("N", "U", "3", "D"), ("N2", "U2", "?", "")], None))
+      == ([("N", "U", "3", "D", "user"), ("N2", "U2", "?", "", "user")], None))
+check("catalogs: who registered it, and which one Remove removes",
+      main.read_catalogs("kiwi", lambda *a, **k: P(0, "N\tU\t3\tD\tuser system\n"))[0][0][4] == "user system"
+      and [main.catalog_removal("U", w) for w in ("user", "user system", "system")]
+      == [["catalog", "remove", "--", "U"]] * 2 + [["catalog", "remove", "--system", "--", "U"]])
+check("pin: every installed part, each in its own list",
+      main.pin_commands("a", "v1", "user") == main.pin_commands("a", "v1", "") == [["pin", "--", "a", "v1"]]
+      and main.pin_commands("a", "v1", "system") == [["pin", "--system", "--", "a", "v1"]]
+      and main.pin_commands("a", "v1", "user system") == [["pin", "--", "a", "v1"], ["pin", "--system", "--", "a", "v1"]])
+check("unpin: what is pinned",
+      main.pin_commands("a", "", "user system", "v1", "v1") == [["unpin", "--", "a"], ["unpin", "--system", "--", "a"]]
+      and main.pin_commands("a", "", "user system", "", "v1") == [["unpin", "--system", "--", "a"]]
+      and main.pin_commands("a", "", "user", "v1") == [["unpin", "--", "a"]])
+check("pinned: said per part when they differ",
+      [main.pinned_text(*x) for x in (("", "", "user system"), ("v1", "v1", "user system"), ("", "v1", "system"),
+                                      ("", "v1", "user system"), ("v1", "", "user"))]
+      == ["", "held at v1", "held at v1", "your part follows its releases, root's part held at v1", "held at v1"])
 check("catalogs: a failure is not an empty list", main.read_catalogs("kiwi", lambda *a, **k: P(1, "", "x\nboom"))
       == ([], "boom") and main.read_catalogs("kiwi", boom)[1])
 

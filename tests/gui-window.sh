@@ -33,7 +33,7 @@ now=$(date +%s)
 printf '%s\t%s\n' "$((now-90000))" "install	gnome-monitor	ok	0.3.2	you	" "$((now-7200))" "update	kiwi-fox	failed	1.0.0	timer	kiwi-fox: the update step failed" \
     "$((now-3600))" "uninstall	old-tool	ok	1.0	you	" > "$HOME/.local/share/kiwi-updater/activity"
 echo ask > "$t/deps"
-mkdir "$t/shots"
+mkdir "$t/shots"; echo "about it" > "$t/shots/A&B.md"
 python3 - "$t" <<'PNG'
 import struct, sys, zlib
 def png(path, w, h, rgb):
@@ -54,8 +54,9 @@ case "\$*" in
                               printf 'Kiwi catalog\thttps://k.test/a/kiwi-catalog.git\t4\tKiwi Network apps\n' ;;
     "config auto-deps")       [[ ! -e "$t/depsfail" ]] || exit 1; cat "$t/deps" ;;
     "config auto-deps "*)     exit 1 ;;
-    "info --porcelain -- gnome-monitor") printf 'repo_dir=%s\nscreenshots=one.png two.png ../out.png\n' "$t/shots" ;;
-    "info --porcelain"*)      printf 'depends_installs_system=\ntarget_user=%s\ntarget_ref_user=v0.4.3\ntarget_system=%s\ntarget_ref_system=v0.4.3\n' $A $B ;;
+    "info --porcelain -- gnome-monitor") printf 'repo_dir=%s\nscreenshots=one.png two.png ../out.png\nabout=A&B.md\n' "$t/shots" ;;
+    "info --porcelain"*)      [[ ! -e "$t/infofail" ]] || exit 1
+                              printf 'depends_installs_system=\ntarget_user=%s\ntarget_ref_user=v0.4.3\ntarget_system=%s\ntarget_ref_system=v0.4.3\n' $A $B ;;
 esac
 SH
 echo enabled > "$t/timer"
@@ -301,6 +302,7 @@ def go(app):
     over = win.page.shots.get_first_child()
     car = over.get_child()
     check("its pictures are on the page, none from outside its folder", car.get_n_pages() == 2 and win.page.shots.get_mapped(), car.get_n_pages())
+    check("its README is named as it is, with an & too", "A&B.md" in page_text(win))
     arrows = [c for c in kids(over) if isinstance(c, Gtk.Button)]
     prev, nxt = arrows
     check("the first picture: only Next", nxt.get_visible() and not prev.get_visible())
@@ -446,6 +448,14 @@ def go(app):
     win.open_app("kiwi-killswitch"); spin(most=1.2)
     check("its page says that it has a system part", "Outside your home directory" in page_text(win) or win.page.app.needs_root)
     shot("9-app-system")
+    open(T + "/infofail", "w").close(); win.run_action("install", ["kiwi-killswitch"])
+    spin(lambda: win.get_visible_dialog() is not None, 6); dlg = win.get_visible_dialog()
+    check("no release to show: nothing to install", dlg is not None and not dlg.has_response("install")
+          and dlg.has_response("again") and not calls("install "))
+    os.remove(T + "/infofail")
+    if dlg:
+        dlg.force_close()
+    spin(lambda: win.get_visible_dialog() is None, 4); before = len(calls("info --porcelain")) - 1
     win.run_action("install", ["kiwi-killswitch"])
     win.run_action("install", ["kiwi-killswitch"])          # a double click
     spin(lambda: win.get_visible_dialog() is not None, 6); spin(most=0.5)

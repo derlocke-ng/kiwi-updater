@@ -3,6 +3,52 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
+## 3.6.5 — unreleased
+
+Hardening after a review of the whole program: what was found is checked with
+a test each.
+
+**When something is cut off**
+
+- `kiwi pin` and `kiwi unpin` on a full disk emptied the list of apps. The
+  list now stays as it was, and kiwi says so.
+- Lists, pinned keys, records of what is installed and kiwi's own files are on
+  the disk before they replace the old ones. After a power cut one of them
+  could be empty. An empty one is noticed now: kiwi restores it from what is
+  installed, or says what to do.
+- An update that was killed while the old files were being put back is
+  repaired by the next update. `kiwi list --check` no longer hides that an app
+  needs repair, and `kiwi update` no longer calls its root part up to date.
+- A cut-off `/etc/kiwi-updater/mode` no longer changes how root's part works.
+
+**Two at once**
+
+- Two kiwis started at the same moment could stop with "kiwi needs the GNU
+  versions of realpath, flock and find", or fail to fetch a catalog.
+- `kiwi doctor` called the lock stale while a listing used it, and said to
+  delete it.
+
+**Trust**
+
+- Stricter checks when a catalog or an app moves to another address, when a
+  release is compared with the one that was shown, and for package names.
+  `kiwi info` and the password prompt name everything that installs as root,
+  also what its dependencies need.
+- An address in your own list that is not installed yet stays as you wrote it,
+  also when a catalog says that the app has moved. What is installed follows a
+  move as before.
+
+**Kiwi Apps**
+
+- Pin holds the root part of an app too, and the page shows a pin that only
+  root's part has.
+- Without an answer about the release there is no root install to confirm, but
+  "Try Again".
+- Removing a catalog that root registered too says so, and can remove it there.
+- Activity shows when a background update could not update a root part, or has
+  reached no source for days.
+- One app with an incomplete manifest could stop the whole list.
+
 ## 3.6.4 — 2027-01-01
 
 - The timer for background updates could stand still until the next boot. When

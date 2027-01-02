@@ -105,7 +105,8 @@ kiwi shows `NAME` and `DESCRIPTION` in `kiwi catalog list` and in Kiwi Apps.
 A signed catalog can move to another address: add `MOVED_TO=<new url>` to the
 `catalog.manifest` at the old address, in a signed commit. kiwi follows if the
 newest commit at the new address is signed by the same key, and changes the
-address in your list of catalogs. Otherwise it stays where it is and says so.
+address in your list of catalogs. Otherwise it stays where it is and says so,
+also when the new repository has the name of another catalog you use.
 Root's list is changed by root's part of kiwi, by the same rule.
 
 ## Running your own catalog

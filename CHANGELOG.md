@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.7 — unreleased
+## 3.6.7 — 2027-01-02
 
 - **For app authors:** `kiwi-release tag` and the release workflow also run the
   app's own version check when it is `tools/check-version.sh`, where

@@ -22,6 +22,13 @@ a test each.
 - An update that was killed while git was writing could stop all later updates
   of that app or catalog, while every background run ended as a success. kiwi
   now removes the lock git left behind.
+- When a signing key cannot be written (a full disk, for example), kiwi now
+  says so and stops, for apps and for catalogs.
+- In timer mode, a root update that you started yourself and that failed is now
+  listed in Activity.
+- Kiwi Apps no longer asks about an app that comes along as root when its
+  release could not be looked up, and pins an app with only a root part in
+  root's list.
 - A cut-off `/etc/kiwi-updater/mode` no longer changes how root's part works.
 
 **Two at once**

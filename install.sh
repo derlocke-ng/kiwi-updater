@@ -831,7 +831,7 @@ root_install() {
     chmod 755 "$SYS_DATA" "$SYS_DATA/repos"
     printf '%s\n' "$mode" > "$SYS_CONF/mode.kiwi-new" && chmod 644 "$SYS_CONF/mode.kiwi-new" &&
         durable "$SYS_CONF/mode.kiwi-new" && mv -fT "$SYS_CONF/mode.kiwi-new" "$SYS_CONF/mode" ||
-        { echo "error: could not write $SYS_CONF/mode (is the disk full?)" >&2; return 1; }
+        { rm -f "$SYS_CONF/mode.kiwi-new"; echo "error: could not write $SYS_CONF/mode (is the disk full?)" >&2; return 1; }
     seed_list "$SYS_CONF/apps.list"     "kiwi system apps — installed as root; options: branch=<b> ref=<tag>"
     seed_catalogs "$SYS_CONF/catalogs.list" "kiwi system catalogs — git URLs of catalog repos"
     pin_default_catalog "$SYS_CONF/signers"

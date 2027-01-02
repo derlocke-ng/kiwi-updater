@@ -227,6 +227,12 @@ check("root dialog: the commits become --expect values",
 also, shown = main.root_plan("target_system=%s\ndepends_installs_system=dep\ndepends_target_system=dep=%s bad=x\n" % (A, B))
 check("root dialog: an app that comes along as root is bound to its commit too",
       main.expect_args({**main.also_expected({"app": shown}), "app": shown}) == ["app:system=" + A, "dep:system=" + B])
+check("root dialog: nobody is asked about a release nobody looked up, also of an app that comes along",
+      [main.not_looked_up(["app"], {"app": ["dep"]}, s) for s in ({"app": shown}, {"app": {"system": (A, "")}}, {})]
+      == [[], ["dep"], ["app", "dep"]])
+check("pin: an app that is not installed and has only a root part goes to root's list",
+      main.pin_commands("a", "v1", "", scopes="system") == [["pin", "--system", "--", "a", "v1"]]
+      and main.pin_commands("a", "v1", "", scopes="user system") == [["pin", "--", "a", "v1"]])
 
 
 def markup_ok(t):

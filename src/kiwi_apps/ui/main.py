@@ -742,10 +742,11 @@ def catalog_removal(url, who):
     return ["catalog", "remove"] + ([] if "user" in who.split() else ["--system"]) + ["--", url]
 
 
-def pin_commands(name, ref, installed, pinned="", pinned_system=""):
+def pin_commands(name, ref, installed, pinned="", pinned_system="", scopes=""):
     """The commands that pin an app to ref (unpin: ""). Each part follows its
-    own list: a pin of yours does not hold the root part."""
-    parts = installed.split() or ["user"]
+    own list: a pin of yours does not hold the root part. Not installed yet:
+    your list, unless the app has only a root part (scopes)."""
+    parts = installed.split() or (["system"] if scopes.split() == ["system"] else ["user"])
     if not ref:
         return ([["unpin", "--", name]] if pinned or not pinned_system else []) + (
             [["unpin", "--system", "--", name]] if pinned_system else [])
@@ -937,6 +938,13 @@ def root_plan(info_porcelain):
     if come:
         plan["also"] = come
     return also, plan
+
+
+def not_looked_up(names, also, shown):
+    """The apps root would install without anybody having seen which release:
+    the ones asked for, and the ones that come along."""
+    return sorted({n for n in names if "system" not in shown.get(n, {})}
+                  | {d for n in names for d in also.get(n, ()) if d not in shown.get(n, {}).get("also", {})})
 
 
 def also_expected(shown):
@@ -1485,7 +1493,7 @@ class AppPage(Gtk.Box):
         return g
 
     def _pin(self, ref):
-        for c in pin_commands(self.app["name"], ref, self.app["installed_scopes"], *self._pins):
+        for c in pin_commands(self.app["name"], ref, self.app["installed_scopes"], *self._pins, self.app["scopes"]):
             self.win.run_cli(c)
 
     # ---- what is about to run -------------------------------------------
@@ -3036,7 +3044,7 @@ class Window(Adw.ApplicationWindow):
         shown = shown or {}
         # Without the release there is nothing to ask about, and the install
         # would run whichever there is by then.
-        blind = [name for name, *_ in apps if "system" not in shown.get(name, {})]
+        blind = not_looked_up([name for name, *_ in apps], also, shown)
         if blind:
             if not self.busy:
                 self.title.set_subtitle("")

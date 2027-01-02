@@ -492,10 +492,16 @@ catalog_pin() { # url -> the pin file for this catalog, in this process's scope
     echo "$(signers_dir "$sc")/catalogs/$(dir_name "$1")"
 }
 
+# Both pin_* say so and return 1 when the key cannot be written, and every caller
+# stops there: going on would check nothing, as if there never was a pin.
 pin_catalog() { # pin-file name "type base64"
-    mkdir -p "$(dirname "$1")"; chmod 755 "$(dirname "$(dirname "$1")")" "$(dirname "$1")" 2>/dev/null
-    printf '%s namespaces="git" %s\n' "catalog-$2" "$3" > "$1.tmp" && chmod 644 "$1.tmp" &&
-        durable "$1.tmp" && mv -f "$1.tmp" "$1" && : > "$1.signed" && chmod 644 "$1.signed"
+    mkdir -p "$(dirname "$1")" 2>/dev/null; chmod 755 "$(dirname "$(dirname "$1")")" "$(dirname "$1")" 2>/dev/null
+    # .signed first: a pin without it still lets unsigned commits through
+    { printf '%s namespaces="git" %s\n' "catalog-$2" "$3" > "$1.tmp" && chmod 644 "$1.tmp" &&
+        durable "$1.tmp" && : > "$1.signed" && chmod 644 "$1.signed" && mv -f "$1.tmp" "$1"; } 2>/dev/null && return 0
+    rm -f "$1.tmp" 2>/dev/null
+    warn "catalog $2: could not write its signing key to $1 (is the disk full?) — keeping the cached copy"
+    return 1
 }
 
 catalog_trusted() { # dir url current new -> may the catalog move from current to new?
@@ -539,7 +545,7 @@ catalog_trusted() { # dir url current new -> may the catalog move from current t
     fi
     # a preview pins nothing (N01); the run that follows it does
     if (( ! DRY_RUN )) && key="$(commit_signer "$dir" "$new")"; then
-        pin_catalog "$f" "$name" "$key"
+        pin_catalog "$f" "$name" "$key" || return 1
         info "catalog $name: trusting commits signed by $(key_fp "$key") (its first signed commit)" >&2
     fi
     return 0
@@ -871,6 +877,12 @@ moves_here() { # which old addresses is something installed from?
     done
     [[ $SIDE -ne 0 ]] || return 0
     sys_state_load
+    if (( ! SS_HAVE )); then       # an older root part, or its list was cut off: look for yourself
+        for d in "$SYS_DATA_DIR"/repos/*/; do
+            [[ -f ${d}.kiwi-installed ]] || continue
+            u="$(clone_origin "${d%/}")"; [[ -z $u ]] || MV_HERE[$(norm_url "$u")]=1
+        done
+    fi
     for n in ${SS_URL[@]+"${!SS_URL[@]}"}; do [[ -z ${SS_URL[$n]} ]] || MV_HERE[$(norm_url "${SS_URL[$n]}")]=1; done
 }
 entry_out() { # source url opts: one entry, under the address the app has now
@@ -2088,8 +2100,7 @@ cmd_config() { # [key [value]]   (--system: root's settings)
            mkdir -p "$(dirname "$f")"; touch "$f"
            local tmp; tmp="$(mktemp "$f.XXXXXX")" || die "cannot write in ${f%/*}"
            { grep -v '^auto-deps=' "$f" 2>/dev/null || (( $? == 1 )); } > "$tmp" && echo "auto-deps=$2" >> "$tmp" &&
-               durable "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; die "could not write $f — it is as it was"; }
-           chmod 644 "$f"
+               chmod 644 "$tmp" && durable "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; die "could not write $f — it is as it was"; }
            info "auto-deps=$2 in $f" ;;
         *) die "usage: kiwi config [auto-deps [ask|yes|no]] [--system]" ;;
     esac
@@ -2669,9 +2680,12 @@ pinned_fp() { # scope url -> the fingerprint of the pinned key, or nothing
 
 pin_signer() { # scope name "type base64" why
     local d; d="$(signers_dir "$1")"
-    mkdir -p "$d"; chmod 755 "$d"
-    printf '%s namespaces="git" %s\n' "$2" "$3" > "$d/$2.tmp" &&
-        chmod 644 "$d/$2.tmp" && durable "$d/$2.tmp" && mv -f "$d/$2.tmp" "$d/$2"
+    mkdir -p "$d" 2>/dev/null; chmod 755 "$d" 2>/dev/null
+    { printf '%s namespaces="git" %s\n' "$2" "$3" > "$d/$2.tmp" &&
+        chmod 644 "$d/$2.tmp" && durable "$d/$2.tmp" && mv -f "$d/$2.tmp" "$d/$2"; } 2>/dev/null || {
+        rm -f "$d/$2.tmp" 2>/dev/null
+        warn "$2: could not write its signing key to $d/$2 (is the disk full?) — refusing"
+        return 1; }
     # >&2: this runs inside sync_repo, whose stdout is the clone's path
     info "$2: trusting releases signed by $(key_fp "$3") ($4)" >&2
 }
@@ -2712,7 +2726,7 @@ release_trusted() { # scope dir url tref sha opts -> may this scope check out <s
         # release is the one that was here; without one, somebody has to say.
         cur="$(release_tags_at "$dir" "$(marker_sha "$dir")" | tail -1)"
         if [[ -n $cur ]] && command -v ssh-keygen >/dev/null 2>&1 && ckey="$(tag_signer "$dir" "$cur")"; then
-            pin_signer "$scope" "$name" "$ckey" "its pin was lost; the key of the installed $cur"
+            pin_signer "$scope" "$name" "$ckey" "its pin was lost; the key of the installed $cur" || return 1
         else
             warn "$name: the key kiwi pinned for it was lost (an empty file), and the installed release does not name it — refusing"
             warn "  To pin the key of the next release: $(trust_cmd "$scope" "$name"), then: kiwi update $name"
@@ -2751,9 +2765,9 @@ release_trusted() { # scope dir url tref sha opts -> may this scope check out <s
         [[ -e $f.reset ]] ||
             cur="$(release_tags_at "$dir" "$(marker_sha "$dir")" | tail -1)"
         if [[ -n $cur ]] && ckey="$(tag_signer "$dir" "$cur")"; then
-            pin_signer "$scope" "$name" "$ckey" "the key of the installed $cur"
+            pin_signer "$scope" "$name" "$ckey" "the key of the installed $cur" || return 1
         elif [[ $scope == user && -n "$(marker_sha "$dir")" && ! -e $f.reset ]]; then
-            pin_signer "$scope" "$name" "$key" "its first signed release; the ones before were not signed"
+            pin_signer "$scope" "$name" "$key" "its first signed release; the ones before were not signed" || return 1
         elif signed_only "$scope"; then
             if [[ $scope == system ]]; then
                 warn "$name: no signing key pinned yet — not updated without a password"
@@ -2762,7 +2776,7 @@ release_trusted() { # scope dir url tref sha opts -> may this scope check out <s
             fi
             return 1
         else
-            pin_signer "$scope" "$name" "$key" "the release being installed, authenticated"
+            pin_signer "$scope" "$name" "$key" "the release being installed, authenticated" || return 1
             rm -f "$f.reset"
         fi
     fi
@@ -3527,8 +3541,8 @@ dispatch() { # verb extra_flag
             current) if [[ "$(marker_sha "$(scope_dir system "${T_URL[$si]}")")" != "${sys_before[${T_URL[$si]}]}" ]]
                      then sh4=updated; fi ;;
             behind)  sh4=waiting
-                     # not in timer mode: there the root part follows by itself
-                     if [[ $(system_mode) != timer ]]; then
+                     # not for the timer in timer mode: there the root part follows by itself
+                     if [[ ${KIWI_UNATTENDED:-0} != 1 || $(system_mode) != timer ]]; then
                          FIRST_WARNING="its root part was not updated: it needs your password, or root refused it or failed (kiwi update $(dir_name "${T_URL[$si]}"))"
                          activity update "${T_URL[$si]}" failed ""
                      fi ;;
@@ -4877,7 +4891,7 @@ To remove it there (asks for your password): kiwi catalog remove $url --system"
             if [[ $SIDE -ne 0 ]] && list_has "$SYS_CATALOGS" "$url"; then
                 info "removed from your list"
                 warn "it is also registered for root, which goes on updating root parts from it$(
-                    grep -qF -- "$url" < <(catalog_urls) && echo ', and its apps stay listed')."
+                    list_has <(catalog_urls) "$url" && echo ', and its apps stay listed')."
                 warn "  To remove it there too (asks for your password): kiwi catalog remove $url --system"
                 return 0
             fi

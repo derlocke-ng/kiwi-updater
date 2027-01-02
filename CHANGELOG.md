@@ -3,7 +3,7 @@
 Earlier entries are the release commit subjects, which is where this project's
 history actually lives.
 
-## 3.6.5 — unreleased
+## 3.6.5 — 2027-01-02
 
 Hardening after a review of the whole program: what was found is checked with
 a test each.

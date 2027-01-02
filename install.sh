@@ -230,6 +230,8 @@ root_from_own_clone() {
         root_owned_chain "$ROOT_CLONE" ||
             { echo "error: $ROOT_CLONE is not root-owned all the way up — refusing to use it" >&2; exit 1; }
         url="$(git -C "$ROOT_CLONE" remote get-url origin 2>/dev/null || true)"
+        # locks of a git that was killed, as in get-kiwi.sh
+        find "$ROOT_CLONE/.git" -path "$ROOT_CLONE/.git/objects" -prune -o -type f -name '*.lock' -mmin +2 -exec rm -f {} + || true
         (( FROM_COPY )) || rgit -C "$ROOT_CLONE" fetch --quiet --tags origin
     elif (( FROM_COPY )); then
         # The release comes from a copy on this machine that only root can

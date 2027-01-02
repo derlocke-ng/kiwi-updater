@@ -3286,6 +3286,25 @@ t_G35() { # smaller things of the second look at 3.6.5
     check G35 "${r[*]}" f
 }
 
+t_G36() { # a kiwi whose own clone is stuck on a git lock gets out by installing again
+    local r=() w=/tmp/kt-g36 s=$ROOTGIT/kiwi-updater.git c=/var/lib/kiwi-updater/repos/kiwi-updater
+    rm -rf $w; cp -r $W $w; mkdir -p $ROOTGIT /etc/kiwi-updater; chmod 777 /tmp
+    ( cd $w && rm -rf .git && git init -q && git add -A && git commit -qm base && git -c gpg.format=ssh -c user.signingkey=$KEYA tag -s v8.0.0 -m v8.0.0 && git clone -q --bare . $s )
+    chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT; git config --system --add safe.directory '*'
+    echo $s > /etc/kiwi-updater/self-url; echo "t namespaces=\"git\" $(cut -d' ' -f1,2 $KEYA.pub)" > /etc/kiwi-updater/self-signers; chmod -R go-w /etc/kiwi-updater
+    cp $W/get-kiwi.sh /tmp/kt-g36-get.sh; chmod 644 /tmp/kt-g36-get.sh
+    you() { runuser -u $T -- env -i HOME=$TH KIWI_REPO=$s PATH=$STUBS:/usr/bin:/bin bash /tmp/kt-g36-get.sh --minimal --cli-only </dev/null >/dev/null 2>&1; }
+    root() { env -i HOME=/root PATH=$STUBS:/usr/sbin:/usr/bin:/bin bash $w/install.sh install --with-system=manual </dev/null >/dev/null 2>&1; }
+    tag() { git -C "$1" describe --tags --exact-match HEAD 2>/dev/null; }
+    you; root; r+=("first=$(tag "$(urepo kiwi-updater)"),$(tag $c)")
+    ( cd $w && echo y > NEWFILE && git add -A && git commit -qm n && git -c gpg.format=ssh -c user.signingkey=$KEYA tag -s v9.0.0 -m v9.0.0 && git push -q $s HEAD:main v9.0.0 ); chown -R root $ROOTGIT; chmod -R go-w $ROOTGIT
+    : > "$(urepo kiwi-updater)/.git/index.lock"; : > $c/.git/index.lock; touch -d '-1 hour' "$(urepo kiwi-updater)/.git/index.lock" $c/.git/index.lock
+    you; root; r+=("again=$(tag "$(urepo kiwi-updater)"),$(tag $c)")
+    git config --system --unset-all safe.directory
+    f() { [[ "${r[*]}" == "first=v8.0.0,v8.0.0 again=v9.0.0,v9.0.0" ]]; }
+    check G36 "${r[*]}" f
+}
+
 
 for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1 S2 S5 \
          P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P22 P23 P25 \
@@ -3293,7 +3312,7 @@ for t in F1 F2 F3 F4 F5 F6 F7 F8 F10 F11 F11b F12 F13 F14 F15 F16 F17 F18 F19 S1
          H1 H2 H3 M1 M2 M3 M6 M7 L1 Q1 Q4 H4 H4B K7 K11 V1 V2 R1 R3 V3 R2 RU BU DP \
          N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 F21 F22 F25 \
          SC1 SC2 SC5 RI1 RI2 RI3 RI4 MV1 MV2 MV3 CP1 RC1 SR1 SR2 SR3 SR4 SR5 KA1 KA2 OU1 TM1 \
-         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33 G34 G35; do run $t; done
+         G01 G02 G03 G04 G06 G07 G08 G10 G11 G21 G22 G23 G24 G25 G26 G27 G28 G29 G30 G31 G32 G33 G34 G35 G36; do run $t; done
 reset
 echo
 if (( BUGS )); then echo "$BUGS finding(s) still reproduce"; exit 1; fi

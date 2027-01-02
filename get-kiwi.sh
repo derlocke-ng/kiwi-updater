@@ -99,6 +99,10 @@ main() {
 
     if [[ -d "$DIR/.git" ]]; then
         echo ":: refreshing existing clone in $DIR"
+        # A git that was killed leaves its lock file, and every later fetch or
+        # checkout fails on it. Before 3.6.5 kiwi did not remove it, so a kiwi
+        # stuck that way never got the release that does: this is its way out.
+        find "$DIR/.git" -path "$DIR/.git/objects" -prune -o -type f -name '*.lock' -mmin +2 -exec rm -f {} + || true
         git -C "$DIR" fetch --quiet --tags origin
     else
         fresh=1

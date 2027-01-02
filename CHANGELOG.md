@@ -21,7 +21,9 @@ a test each.
   needs repair, and `kiwi update` no longer calls its root part up to date.
 - An update that was killed while git was writing could stop all later updates
   of that app or catalog, while every background run ended as a success. kiwi
-  now removes the lock git left behind.
+  now removes the lock git left behind: an app that has not been updated since
+  is put right by itself. If kiwi itself is stuck at an older version, run the
+  [install line](https://github.com/derlocke-ng/kiwi-updater/blob/main/docs/install.md) once more; your apps and lists stay.
 - When a signing key cannot be written (a full disk, for example), kiwi now
   says so and stops, for apps and for catalogs.
 - In timer mode, a root update that you started yourself and that failed is now

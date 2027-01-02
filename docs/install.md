@@ -101,6 +101,9 @@ is then root's part alone, which installs, updates, removes and lists.
 kiwi-updater's release key, and runs that release's `install.sh`. It refuses a
 release that is not signed by that key. See [Security](security.md).
 
+Running the same line again is also the way out when kiwi no longer updates
+itself. Your apps and lists stay as they are.
+
 The [Kiwi Network catalog](https://github.com/derlocke-ng/kiwi-catalog) is
 registered during the install. Try:
 
